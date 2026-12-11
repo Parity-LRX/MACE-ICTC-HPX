@@ -1,0 +1,33 @@
+# Global HPX stress and pressure-driven cell updates with the native interface.
+variable data index system.data
+variable model index demo-ictc.pth
+variable elements index "O Mg"
+variable cutoff index 6.0
+variable model_kind index auto
+variable head index omat_pbe
+variable radial_lower index 0.05
+variable steps index 20
+variable dt index 0.0001
+variable temperature index 300.0
+variable pressure index 0.0
+
+units metal
+atom_style atomic
+boundary p p p
+atom_modify map array
+read_data ${data}
+pair_style mff/torch/kk ${cutoff} cuda native_periodic &
+ model_kind ${model_kind} head ${head} radial_lower ${radial_lower} mpi_mode layer
+pair_coeff * * ${model} ${elements}
+neighbor 0.5 bin
+neigh_modify every 1 delay 0 check yes
+velocity all create ${temperature} 1701 mom yes rot no dist gaussian
+fix integrator all npt temp ${temperature} ${temperature} 0.1 iso ${pressure} ${pressure} 1.0
+timestep ${dt}
+compute pvir all pressure NULL virial
+thermo 1
+thermo_style custom step atoms pe temp vol pxx pyy pzz pxy pxz pyz &
+ c_pvir[1] c_pvir[2] c_pvir[3] c_pvir[4] c_pvir[5] c_pvir[6]
+thermo_modify format float %.17g flush yes
+run ${steps}
+write_restart npt.restart
