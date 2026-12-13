@@ -122,6 +122,7 @@ class LayerCapacity(DomainCapacity):
                                self.boundary_exchange.boundary_nodes)
         self.direct = owned <= tile_atoms and graph.num_atoms <= max_tile_atoms
         self.pages = ()
+        self._init_page_activation()
         self.stage, self.transport = _LayerPage(self), _LayerTransport(self)
         self.projected, self.cotangents = [], []
         self._direct_topology_active = self._isolated_page = False

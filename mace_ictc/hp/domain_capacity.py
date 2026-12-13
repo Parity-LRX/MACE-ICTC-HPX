@@ -281,10 +281,7 @@ class DomainCapacity:
         self.first_node_cache = None
         self._first_node_cache_enabled = False
         self._first_node_cache_limit = 0
-        self._page_states = {}
-        self._page_cache = dict(enabled=False, reason="not_prepared")
-        self._page_cache_pending = False
-        self._page_cache_probe_done = False
+        self._init_page_activation()
         self._page_cache_native_budget = (None if page_cache_native_budget is None
                                           else dict(page_cache_native_budget))
         self._first_message_cache_enabled = self._cached_guard_complete = False
@@ -612,6 +609,13 @@ class DomainCapacity:
         # ghost suffix so its owner's sent rows really retire at this boundary.
         self.projected = values[offset:].clone() if offset else values
         self.projected_ghost_offset = offset
+
+    def _init_page_activation(self):
+        """Start uncached. Only two-layer plans negotiate topology retention."""
+        self._page_states = {}
+        self._page_cache = dict(enabled=False, reason="not_prepared")
+        self._page_cache_pending = False
+        self._page_cache_probe_done = False
 
     def _activate(self,page,positions):
         from .domain_page_cache import PageTopologyState, retire_page_geometry

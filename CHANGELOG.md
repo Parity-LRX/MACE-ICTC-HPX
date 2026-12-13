@@ -19,3 +19,10 @@ integration, manuals, examples and tests.
 New HPX implementations retain the PolyForm Noncommercial 1.0.0 license.
 Existing MIT permissions and third-party notices are retained as described in
 `LICENSE_SCOPE.md`.
+
+### Multilayer paging fix — 2026-12-13
+
+Ordinary models with three or more interaction layers now initialize page
+activation state before the first page is loaded. This fixes an
+`AttributeError` for `_page_states` during paged inference. Regression tests
+cover three through eight layers with host and device state storage.
