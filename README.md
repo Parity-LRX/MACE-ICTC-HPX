@@ -42,8 +42,9 @@ checkpoints. The main entry point is `mace_ictc.hp`.
 
 **HPX accelerates both force-loss training and energy-and-force inference.**
 Recorded results include **5.31× OMat-0 training throughput versus cuEq**,
-**up to 96.3% lower peak allocated training memory** in the ordinary-model
-grid, and **45.2 million-atom energy-and-force evaluations on one 40 GB GPU**
+**5.87× C64 energy-and-force inference throughput versus cuEq**, **up to 92.9%
+lower process GPU memory** in the current ordinary-model inference comparisons,
+and **45.2 million-atom energy-and-force evaluations on one 40 GB GPU**
 for complete pretrained models using host-assisted paging.
 
 The tables summarize existing measurements of optimization milestones included
@@ -54,24 +55,32 @@ Throughput is **atoms/s** for training and model evaluation, and
 **atom-steps/s** for complete LAMMPS timesteps. A throughput ratio is HPX divided
 by the baseline. Memory saved is `100 × (1 − HPX / baseline)`.
 
-### cuEq: matched whole-model training and inference
+### cuEq: current v0.2.0 ordinary-model measurements
 
-The manuscript grid uses two-interaction models with full Clebsch–Gordan (CG)
-couplings, correlation order 3, channels `C = 32/64/96/128`, hidden and edge
-angular degrees `Lh = Le = 1/2/3`, and `N = 1,024–16,384` atoms with 50 directed
-edges per atom. Each ratio compares the same model configuration and graph.
+These results use the **current v0.2.0 runtime**, rather than the earlier
+manuscript-grid HPX snapshot. Each pair uses identical input graphs and model
+configurations on the same A100, with two fresh processes per backend in
+reversed order. The models use full Clebsch–Gordan couplings, two interactions,
+hidden and edge angular degrees `Lh=Le=3`, correlation order 3, four active
+elements, a 5 Å cutoff and 50 directed edges per atom.
 
-| Workload | Completed pairs | Median throughput ratio | Highest throughput ratio | Median peak allocated memory saved | Highest peak allocated memory saved |
-|---|---:|---:|---:|---:|---:|
-| Energy + force inference | 60 | **5.17×** | **25.72×** | **91.2%** | **94.6%** |
-| Complete energy + force-loss training step | 58 | **2.80×** | **4.56×** | **92.5%** | **96.3%** |
+Inputs and graphs are GPU resident. After eight warmups, training resets model
+parameters and AdamW state. Rates pool all 40 timed updates or evaluations,
+including the first after reset. Training uses the default `ForceTrainer`
+path with MSE(E/N) + 10 MSE(F), AdamW learning rate `1e-3`, weight decay `0.01`,
+and foreach/fused disabled. Inference uses the default `prepare_inference`
+path. cuEq uses its fused CUDA operators and direct-edge force derivatives.
+Neither backend uses an outer `torch.compile` wrapper.
 
-These memory percentages refer to **PyTorch peak allocated memory**. A separate
-large-graph ordinary-model scan at 8,192 and 16,384 atoms records **2.78–4.39×**
-training throughput and **86.5–92.8% lower full-process GPU memory** across 22
-matched configurations. In that scan both graphs are GPU resident and timing
-includes loss evaluation, force-loss backward and AdamW. cuEq uses its CUDA
-operators without an outer `torch.compile` wrapper.
+| Model | Task | Atoms | HPX / cuEq atoms/s | Speedup | HPX / cuEq process peak (GiB) | Process memory saved | Allocated memory saved |
+|---|---|---:|---:|---:|---:|---:|---:|
+| C64, `Lh=Le=3` | Complete energy + force-loss training step | 16,384 | **158,598 / 36,649** | **4.33×** | **3.45 / 38.29** | **91.0%** | **90.0%** |
+| C64, `Lh=Le=3` | Energy + force inference | 32,768 | **660,467 / 112,515** | **5.87×** | **2.30 / 26.74** | **91.4%** | **93.2%** |
+| C128, `Lh=Le=3` | Energy + force inference | 16,384 | **294,927 / 60,506** | **4.87×** | **1.88 / 26.53** | **92.9%** | **94.8%** |
+
+Process memory is the **PID-specific NVML peak**, including preparation,
+warmup and timing. Allocated memory is the **PyTorch allocation peak** and is
+reported separately. Model preparation and compilation are outside timing.
 
 #### Pretrained-model training
 
