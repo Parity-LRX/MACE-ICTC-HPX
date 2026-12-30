@@ -38,6 +38,194 @@ The distribution name is **`ictc-o3-hp`**. The Python namespace **`mace_ictc`**
 is retained for compatibility with existing imports, model classes, and
 checkpoints. The main entry point is `mace_ictc.hp`.
 
+## Performance at a glance
+
+**HPX accelerates both force-loss training and energy-and-force inference.**
+Recorded results include **5.31× OMat-0 training throughput versus cuEq**,
+**up to 96.3% lower peak allocated training memory** in the ordinary-model
+grid, and **45.2 million-atom energy-and-force evaluations on one 40 GB GPU**
+for complete pretrained models using host-assisted paging.
+
+The tables summarize existing measurements of optimization milestones included
+in v0.2.0. Single-GPU results use an **NVIDIA A100-SXM4-40GB**. Neural operations
+are FP32 and energy accumulation, including atomic baselines and ZBL, is FP64.
+Execution is dynamic, without CUDA Graph, TF32 or BF16 compensation.
+Throughput is **atoms/s** for training and model evaluation, and
+**atom-steps/s** for complete LAMMPS timesteps. A throughput ratio is HPX divided
+by the baseline. Memory saved is `100 × (1 − HPX / baseline)`.
+
+### cuEq: matched whole-model training and inference
+
+The manuscript grid uses two-interaction models with full Clebsch–Gordan (CG)
+couplings, correlation order 3, channels `C = 32/64/96/128`, hidden and edge
+angular degrees `Lh = Le = 1/2/3`, and `N = 1,024–16,384` atoms with 50 directed
+edges per atom. Each ratio compares the same model configuration and graph.
+
+| Workload | Completed pairs | Median throughput ratio | Highest throughput ratio | Median peak allocated memory saved | Highest peak allocated memory saved |
+|---|---:|---:|---:|---:|---:|
+| Energy + force inference | 60 | **5.17×** | **25.72×** | **91.2%** | **94.6%** |
+| Complete energy + force-loss training step | 58 | **2.80×** | **4.56×** | **92.5%** | **96.3%** |
+
+These memory percentages refer to **PyTorch peak allocated memory**. A separate
+large-graph ordinary-model scan at 8,192 and 16,384 atoms records **2.78–4.39×**
+training throughput and **86.5–92.8% lower full-process GPU memory** across 22
+matched configurations. In that scan both graphs are GPU resident and timing
+includes loss evaluation, force-loss backward and AdamW. cuEq uses its CUDA
+operators without an outer `torch.compile` wrapper.
+
+#### Pretrained-model training
+
+These complete training steps retain the original pretrained parameters,
+element banks and heads. OMat-0 uses the Medium checkpoint; MH-1 selects
+`omat_pbe`. Timing includes input transfer, graph preparation, energy and force
+losses, parameter backward and AdamW. Means include all 20 measured updates
+after reset, including the first. The cuEq controls use the same saved inputs,
+batch sizes and warmup protocol from the earlier measurement campaign.
+
+| Model | Active elements | HPX / cuEq atoms per step | HPX / cuEq atoms/s | Throughput ratio | HPX / cuEq process peak (GiB) | Process memory saved |
+|---|---:|---:|---:|---:|---:|---:|
+| OMat-0 Medium | 8 | 16,384 / 16,384 | **182,874 / 34,437** | **5.31×** | **4.11 / 33.70** | **87.8%** |
+| OMat-0 Medium | 32 | 16,384 / 16,384 | **153,474 / 34,443** | **4.46×** | **5.12 / 33.71** | **84.8%** |
+| OMat-0 Medium | 89 | 16,384 / 16,384 | **141,400 / 34,534** | **4.09×** | **5.90 / 33.70** | **82.5%** |
+| MH-1 | 89 | 32,000 / 8,788 | **42,587 / 12,204** | **3.49×**, across feasible loads | **37.17 / 38.51** | Different atom counts |
+
+At 16,384 atoms with three active elements, HPX additionally records
+**189,209 atoms/s and 3.85 GiB** for OMat-0 and **53,832 atoms/s and 11.97 GiB**
+for MH-1, using the same complete-training-step timing scope.
+
+For MH-1, cuEq runs out of GPU memory at 16,384 atoms. Its best recorded
+successful throughput is at 8,788 atoms. HPX trains **3.64× as many atoms** at
+32,000 while using slightly less process memory. This row compares throughput
+at each backend's feasible load, rather than a same-size training-step ratio.
+At 16,384 atoms, HPX also records 37,105 atoms/s and a 23.32 GiB process peak.
+
+For ordinary C64 with `Lh=1, Le=3` and two interactions, the newer training
+path records **470,019 atoms/s at 94,080 atoms and 89 active elements**, with
+an **8.64 GiB** process peak.
+
+The manuscript's independent training-size scan, using reciprocal graphs with
+50 directed edges per atom, gives the following completed-size/OOM brackets.
+Memory is peak **allocated** GPU memory at each backend's own largest completed
+size. These capacity records retain their original scan timings and are
+separate from the newer training-throughput measurements above.
+
+| Model | HPX largest completed / first tested OOM | cuEq largest completed / first tested OOM | Completed-size ratio | HPX / cuEq allocated peak at own largest size (GiB) |
+|---|---:|---:|---:|---:|
+| OMat-0 Medium | **131,072 / 262,144** | **16,384 / 32,768** | **8.0×** | **28.09 / 29.71** |
+| MH-1 | **32,768 / 65,536** | **8,192 / 16,384** | **4.0×** | **27.26 / 37.60** |
+
+### Inference: large-graph throughput and Symmetrix-XL 0.3.0
+
+The following large-graph examples use the default HPX single-block paths at
+**94,080 atoms and 2,699,340 half bonds**. Inputs and outputs reside on the GPU;
+timing covers the public energy-and-force call after preparation. `C` is the
+channel count, `Lh` the hidden angular degree, and `Le` the edge angular degree.
+The ordinary models have two interactions. Eight-element assignments retain
+the complete checkpoint element bank while activating eight elements on the
+same geometry; Li/P/S uses the physical LiPS composition.
+
+| Model | Active elements | HPX energy + force throughput (atoms/s) |
+|---|---:|---:|
+| C64, `Lh=1, Le=3` | 8 | **1,864,514** |
+| C128, `Lh=1, Le=3` | 8 | **847,676** |
+| OMat-0 Medium | 3, Li/P/S | **947,984** |
+| MH-1 | 3, Li/P/S | **189,638** |
+
+**Same-size comparison with Symmetrix-XL 0.3.0.** The next table uses complete
+**host-to-host energy-and-force calls**, including coordinate upload and
+energy/force download, with changing coordinates and retained neighbor
+topology. Both libraries use identical frozen weights and physical structures.
+The selected XL paths include the fastest recorded applicable profiles at
+these sizes and OMat-0's lower-memory tiled configuration. Pretrained-model
+comparisons use the official staged pipeline. Runs use independent allocations
+on the same GPU model. GPU memory is the PID-specific NVML process peak for the
+listed configuration.
+
+| Model | Atoms | XL 0.3.0 path | HPX / XL atoms/s | HPX / XL throughput | HPX / XL process peak (GiB) | Process memory saved |
+|---|---:|---|---:|---:|---:|---:|
+| C64, `Lh=Le=3`, two interactions | 110,592 | Whole-module capacity | **319,403 / 245,206** | **1.30×** | **7.07 / 8.08** | **12.5%** |
+| C128, `Lh=Le=3`, two interactions | 110,592 | Whole-module capacity | **151,453 / 114,269** | **1.33×** | **10.04 / 14.22** | **29.4%** |
+| OMat-0 Medium | 94,080 | Staged capacity | **946,321 / 1,038,145** | **0.91×** | **4.34 / 6.21** | **30.2%** |
+| OMat-0 Medium | 94,080 | Staged capacity, tiled | **946,321 / 739,710** | **1.28×** | **4.34 / 4.55** | **4.8%** |
+| MH-1 | 21,504 | Staged speed | **210,512 / 184,855** | **1.14×** | **4.59 / 17.50** | **73.8%** |
+
+The MH-1 row is its recorded optimized host-to-host peak at 21,504 atoms.
+OMat-0's fastest XL profile is faster than HPX at this point, while HPX uses
+less process memory. Against XL's lower-memory tiled path, HPX has both higher
+throughput and lower process memory at the same size. These XL 0.3.0
+measurements are throughput comparisons at sampled sizes, rather than an OOM
+capacity search. XL comparisons here cover inference; training comparisons
+use cuEq.
+
+### Single-GPU capacity: physical graphs and synthetic scans
+
+HPX keeps the full graph topology on the host and evaluates bounded GPU pages
+when a graph exceeds its single-block budget. All message-passing dependencies
+are included in each page's computation. The following **confirmed physical
+cutoff-graph endpoints** use periodic replicas, a 6 Å cutoff, and complete
+energy-and-force evaluations. Peak throughput and throughput at the largest
+size are separate measurements.
+
+| Model | Confirmed atoms on one GPU | Throughput at this size (atoms/s) | Process GPU peak (GiB) | Host RSS peak (GiB) |
+|---|---:|---:|---:|---:|
+| C64, `Lh=Le=3`, two interactions | **28,672,000** | **338,880** | **38.55** | **135.5** |
+| C128, `Lh=Le=3`, two interactions | **29,503,488** | **173,347** | **39.35** | **139.4** |
+| OMat-0 Medium | **45,158,400** | **270,726** | **38.63** | **133.0** |
+| MH-1 | **45,158,400** | **71,977** | **38.68** | **133.0** |
+
+These are GPU-input model calls, excluding neighbor construction and complete
+LAMMPS integration. C64/C128 endpoint timings include the later paged-message
+optimization; pretrained endpoints retain the completed capacity-scan timings.
+Paging uses the host RAM shown above in addition to GPU memory.
+
+The manuscript also contains a **synthetic reciprocal-graph capacity scan**
+with 50 directed edges per atom for the pretrained models. Here the compared
+implementations are HPX with host-assisted paging and cuEq with a GPU-resident
+full graph. The ratios describe these execution paths and memory budgets.
+
+| Pretrained model | Largest completed HPX size | Largest completed cuEq size | Capacity ratio |
+|---|---:|---:|---:|
+| OMat-0 Medium | **52,428,800** | **41,984** | **1,249×** |
+| MH-1 | **52,428,800** | **24,576** | **2,133×** |
+
+Synthetic-graph counts and physical-cutoff counts are reported separately.
+These capacity ratios compare the implementations used in the measurements;
+they do not represent a comparison with a separately paged cuEq implementation.
+
+### LAMMPS and multi-GPU results from the manuscript
+
+On matched-size periodic MgO workloads, HPX's dedicated LAMMPS interface
+records **2.64–4.43× complete-timestep throughput** and **84.0–94.0% lower
+process GPU memory** than MACE-cuEq through ML-IAP/Kokkos. These C64/C128
+models use `Lh=1, Le=3`, two interactions and a 6 Å cutoff. Complete timesteps
+include neighbor handling, communication, force evaluation and NVE integration.
+An additional single-A100 C64 LiPS measurement at 94,080 atoms records
+**1,685,772 atom-steps/s**, with a **3.54 GiB** process peak.
+
+The four-model manuscript study reports the following **2→8 GPU efficiencies**
+on A100 40GB GPUs. Strong scaling fixes total atoms; weak scaling fixes atoms
+per GPU. With `T_P` denoting complete timestep time on `P` GPUs, the efficiencies
+are `T_2 / (4 × T_8)` and `T_2 / T_8`, respectively.
+Strong-scaling total atom counts are 1,124,864 (C64), 512,000 (C128), 681,472
+(OMat-0) and 262,144 (MH-1). GPU process peaks include initialization and warmup.
+
+| Model | Strong efficiency, 2→8 GPUs | Weak efficiency, 2→8 GPUs | 8-GPU strong throughput (million atom-steps/s) | 8-GPU weak throughput (million atom-steps/s) | Weak-scaling atoms at 8 GPUs | Weak-scaling largest per-GPU process peak (GiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| C64 | **101.5%** | **91.0%** | **4.091** | **3.694** | **8,489,664** | **15.53** |
+| C128 | **93.1%** | **95.4%** | **1.982** | **2.063** | **4,096,000** | **15.72** |
+| OMat-0 Medium | **87.7%** | **93.1%** | **1.564** | **1.548** | **5,088,448** | **26.23** |
+| MH-1 | **89.1%** | **97.9%** | **0.516** | **0.564** | **2,097,152** | **30.73** |
+
+Each strong/weak curve uses its selected reference load. Distributed execution
+can retain and exchange intermediate features that standalone paged execution
+recomputes. C64's local strong-scaling workload also fits the direct single-block
+path at eight GPUs. These schedule changes can produce superlinear scaling.
+The efficiency percentages above use two GPUs as their reference.
+The same-size cuEq speedups are given separately above; the four-model curves
+use backend-specific loads. The application study also completes **100 ps with
+1.16 million atoms using the complete fine-tuned MH-1 checkpoint on four
+40 GB GPUs**.
+
 ## Installation
 
 Use an isolated environment with a compatible CUDA-enabled PyTorch build:
