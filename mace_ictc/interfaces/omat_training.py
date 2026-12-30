@@ -27,6 +27,8 @@ class OMatTrainingConfig:
     saves an inference table or learned activation across optimizer steps.
     ``min_bond_A`` is the interpolation lower bound (r_min). Shorter bonds use
     the complete original direct radial path for that call.
+    ``topology_schedule`` selects the dataset preparation default; preprocessed
+    snapshots avoid pairing directed neighbors again in each microbatch.
     """
 
     edge_chunk_size: int = 65536
@@ -44,8 +46,14 @@ class OMatTrainingConfig:
     radial_projection_schedule: str = "bounded"
     radial_projection_chunk_bytes: int = 256 << 20
     radial_message_schedule: str = "projected"
+    training_execution: str = "auto"
+    topology_schedule: str = "preprocessed"
 
     def __post_init__(self):
+        if self.topology_schedule not in ("preprocessed", "directed"):
+            raise ValueError("topology_schedule must be preprocessed or directed")
+        if self.training_execution not in ("auto", "legacy"):
+            raise ValueError("training_execution must be auto or legacy")
         if type(self.edge_chunk_size) is not int or self.edge_chunk_size < 1:
             raise ValueError("edge_chunk_size must be a positive integer")
         if type(self.cache_gates) is not bool or type(self.joint_mixed) is not bool:
@@ -127,12 +135,12 @@ class OMatTrainingTopology:
         value._num_graphs = graphs
         return value
 
-    def _device_graph(self, device):
+    def _device_graph(self, device, *, accelerated=False):
         from ..hp.periodic_graph import PeriodicGraph
 
         numbers, batch, source, receiver, lattice = (part.to(device) for part in self._fields)
         return PeriodicGraph._from_validated_half_bonds(numbers, batch, source, receiver, lattice,
-                                                       num_graphs=self._num_graphs)
+                                                       num_graphs=self._num_graphs, split_species=accelerated)
 
 
 class _OMatModules(nn.Module):
@@ -269,6 +277,7 @@ class _Execution(nn.Module):
         grid = prepared.radial_grid
         tabulate = grid is not None and not bool((radius.detach() < grid.lower).any())
         prepared.radial_route = "table" if tabulate else "direct"
+        optimized = prepared.radial_config.training_execution == "auto"
         if tabulate:
             from .omat_live_radial import tables
 
@@ -276,7 +285,7 @@ class _Execution(nn.Module):
                 linear_schedule=prepared.radial_config.radial_linear_schedule,
                 projection_schedule=prepared.radial_config.radial_projection_schedule,
                 projection_chunk_bytes=prepared.radial_config.radial_projection_chunk_bytes,
-                message_schedule=prepared.radial_config.radial_message_schedule)
+                message_schedule=prepared.radial_config.radial_message_schedule, accelerated=optimized)
             density_terms = density_edge.split(1, dim=1)
         else:
             radial, cutoff = model.radial_embedding(radius, prepared.attrs,
@@ -289,9 +298,27 @@ class _Execution(nn.Module):
             summed = terms.new_zeros(graph.num_atoms, 1)
             density.append(summed.index_add(0, receiver, terms).index_add(0, source, terms))
 
+
+        from ..models.pure_cartesian_ictd_fix import ElementConditionedLinearSO3, ICTDBridgeUProductBasisBlockSO3
+        components = (tabulate and optimized and prepared.radial_config.radial_message_schedule == "projected"
+                      and getattr(prepared.rows, "layout", None) is not None and graph.num_atoms >= 8192
+                      and len(core.interactions) == len(core.products) == 2 and core.channels == 128
+                      and not core.interactions[0].use_self_connection
+                      and type(core.interactions[0].message_selector) is ElementConditionedLinearSO3
+                      and core.interactions[0].message_selector.bias is None
+                      and core.interactions[1].use_self_connection
+                      and all(type(product) is ICTDBridgeUProductBasisBlockSO3 for product in core.products)
+                      and all(type(layer.message_norm) is nn.Identity and type(layer.message_output_scale) is nn.Identity
+                              and len(layer.message_linear.weights) == 4 and spec["plan"]["lmax"] == 3
+                              and spec["plan"]["inference_degree_layout"] for layer,spec in zip(core.interactions, prepared.specs)))
         def message_for(index, layer, spec):
+            from ..models.pure_cartesian_ictd_fix import ElementConditionedLinearSO3
+            fold = (optimized and index == 0 and tabulate and getattr(prepared.rows, "layout", None) is not None
+                    and not layer.use_self_connection and type(layer.message_selector) is ElementConditionedLinearSO3
+                    and layer.message_selector.bias is None and spec["plan"]["inference_degree_layout"])
+
             def message(features):
-                packed = linear_up_packed(features, layer.linear_up)
+                packed = linear_up_packed(features, layer.linear_up, accelerated=optimized)
                 if tabulate:
                     if prepared.radial_config.radial_message_schedule == "hidden":
                         from .omat_hidden_polynomial import hidden_polynomial
@@ -302,9 +329,34 @@ class _Execution(nn.Module):
                             graph._pointer, graph._incidences, spec["parity"], spec)
                     else:
                         live = prepared.live_specs[index]
+                        if fold and components and training and compute_force and prepared.radial_config.joint_mixed:
+                            from . import omat_l0
+                            if (omat_l0.canonical_source(core)
+                                    and omat_l0.supported(live, packed, harmonics, gates[index], interval, coordinate)):
+                                composed=omat_l0.project(packed,layer,prepared.rows,gates[index],interval,graph)
+                                if composed is not None:
+                                    return omat_l0.Message.apply(harmonics,coordinate,*composed,source,receiver,
+                                                                 graph._pointer,graph._incidences)
                         paths = live["live_message_function"].apply(packed, harmonics, coordinate, interval,
                             gates[index], units[index], source, receiver, graph._pointer, graph._incidences, live)
-                    return layer.message_linear(dict(enumerate(_PathBlocks.apply(paths, spec["plan"]))))
+                    if fold:
+                        from ..models.packed_species import packed_species_linear
+                        blocks = _PathBlocks.apply(paths, spec["plan"])
+                        result = []
+                        for degree, block in enumerate(blocks):
+                            w = layer.message_linear.weights[str(degree)]
+                            selector = layer.message_selector.weights[str(degree)]
+                            weight = (selector @ w)/max(layer.avg_num_neighbors, 1e-8)
+                            term = packed_species_linear(block, weight, prepared.rows)
+                            result.append((term.transpose(-2,-1) if components else term).flatten(1))
+                        from ..models.periodic.message_projection import _JoinDegrees
+                        return _JoinDegrees.apply(*result)
+                    if optimized and spec["plan"]["inference_degree_layout"]:
+                        from ..models.periodic.message_projection import ProjectMessage
+                        weights = tuple(layer.message_linear.weights.values())
+                        return ProjectMessage.apply(paths, dict(spec["plan"],accelerated_training=True,
+                                                                components=components), *weights)
+                    return layer.message_linear(dict(enumerate(_PathBlocks.apply(paths, spec["plan"]))), degree_layout=optimized)
                 # Keep radial activations; gates live only in this autograd context.
                 hidden = layer.fc[:-1](radial)
                 unit, gate, bias = _folded_weights(layer.tp, layer.fc[-1], hidden)
@@ -312,19 +364,28 @@ class _Execution(nn.Module):
                     raise ValueError("OMat half-bond training requires unbiased radial projections")
                 paths = Message.apply(packed, harmonics, hidden, gate, unit, source, receiver,
                     graph._pointer, graph._incidences, spec["parity"], spec)
-                return layer.message_linear(dict(enumerate(_PathBlocks.apply(paths, spec["plan"]))))
+                return layer.message_linear(dict(enumerate(_PathBlocks.apply(paths, spec["plan"]))), degree_layout=optimized)
+            message.selector_folded = fold or (components and index == 1)
             return message
 
         messages = tuple(message_for(index, layer, spec) for index, (layer, spec) in
                          enumerate(zip(core.interactions, prepared.specs, strict=True)))
 
         def normalize(index, message):
-            return message * (float(core.interactions[index].avg_num_neighbors) / (density[index] + 1))
+            factor = float(core.interactions[index].avg_num_neighbors) / (density[index] + 1)
+            if optimized:
+                from .omat_message_scale import scale
+                if components and index==1:
+                    return scale(message,factor/max(core.interactions[index].avg_num_neighbors,1.e-8),True)
+                return scale(message, factor)
+            return message * factor
 
         dummy = vectors.new_empty(graph.num_atoms, 3)
         atomic = core(dummy, graph._numbers, graph._batch, source, receiver, vectors[:0], cell,
             _periodic_messages=messages, _periodic_species_rows=prepared.rows,
-            pre_product_state_callback=normalize, _fp64_energy=True).reshape(-1)
+            pre_product_state_callback=normalize, _fp64_energy=True,
+            _periodic_flat_contraction="components" if components else optimized,
+            _periodic_training_execution=prepared.radial_config.training_execution).reshape(-1)
         pair = half_bond_repulsion(model.pair_repulsion, radius, source, receiver, graph._numbers)
         atomic = atomic + model.interaction_scale.double() * pair
         offsets = model.atomic_energies.double().index_select(0, prepared.species)
@@ -357,8 +418,18 @@ class OMatTrainHP(nn.Module):
         from .foundation_hp import load_foundation_checkpoint
         from ..cli.convert_mace import _extract_mace_config
 
-        native = (load_foundation_checkpoint(checkpoint) if isinstance(checkpoint, (str, PathLike))
-                  else copy.deepcopy(checkpoint))
+        if isinstance(checkpoint, (str, PathLike)):
+            native = load_foundation_checkpoint(checkpoint)
+        else:
+            from e3nn.o3._spherical_harmonics import _spherical_harmonics
+
+            # Fresh e3nn models can hold a non-pickleable ScriptFunction. Use
+            # the same mathematical function as the checkpoint loader, without
+            # changing the caller's module or the process-wide e3nn JIT mode.
+            memo = {id(module.sph_func): _spherical_harmonics for module in checkpoint.modules()
+                    if module.__class__.__name__ == "SphericalHarmonics"
+                    and isinstance(getattr(module, "sph_func", None), torch.jit.ScriptFunction)}
+            native = copy.deepcopy(checkpoint, memo)
         native = native.cpu().float()
         cfg = _extract_mace_config(native)
         names = [type(layer).__name__ for layer in native.interactions]
@@ -381,6 +452,7 @@ class OMatTrainHP(nn.Module):
     def _apply(self, function, recurse=True):
         result = super()._apply(function, recurse=recurse)
         self._binding = self._specs = None
+        self._basis_reuse = None
         self._generation = getattr(self, "_generation", 0) + 1
         return result
 
@@ -391,6 +463,7 @@ class OMatTrainHP(nn.Module):
         if not isinstance(config, OMatTrainingConfig):
             raise TypeError("config must be OMatTrainingConfig")
         self.training_config = config
+        self._basis_reuse = None
         self._binding = self._specs = None
         self._generation += 1
         return dict(**asdict(config), first_message="polynomial" if config.tabulate_radial else "direct",
@@ -451,6 +524,20 @@ class OMatTrainHP(nn.Module):
             "model.core.energy_output_shift": native.scale_shift.shift.reshape(())})
         return result
 
+    def prepare_dataset(self, records, *, topology_schedule=None, reciprocal_shift_atol_A=1e-6):
+        """Snapshot CPU records, preparing half bonds once by default.
+
+        Use torch.utils.data.DataLoader(..., collate_fn=dataset.collate_fn).
+        Already-running training and custom raw directed batches are unchanged.
+        """
+        from .omat_dataset import OMatTrainingDataset
+
+        if self.training_config.topology_schedule == "directed" and topology_schedule == "preprocessed":
+            raise ValueError("Configure topology_schedule='preprocessed' before preparing preprocessed data")
+        return OMatTrainingDataset(records, self.native.atomic_numbers,
+            topology_schedule=self.training_config.topology_schedule if topology_schedule is None else topology_schedule,
+            reciprocal_shift_atol_A=reciprocal_shift_atol_A)
+
     def prepare_training_graph(self, data, *, topology=None, reciprocal_shift_atol_A=1e-6,
                                tabulate_radial=None, min_bond_A=None, intervals=None, radial_table_layout=None,
                                radial_pair_sharing=None, radial_basis_cache_bytes=None,
@@ -471,24 +558,41 @@ class OMatTrainHP(nn.Module):
 
 class _PreparedTraining:
     def __init__(self, owner, graph, positions, cell, attrs, species, rows, shift_atol, radial_config,
-                 previous_radial_grid=None):
+                 previous_radial_grid=None, topology_route="directed"):
         self.model, self.graph = owner, graph
         self.positions, self.cell, self.attrs, self.species, self.rows = positions, cell, attrs, species, rows
         self.reciprocal_shift_atol_A = shift_atol
         self.specs, self.generation = owner._specs, owner._generation
         self._virial = None
         self.radial_config, self.radial_grid = radial_config, None
+        self.topology_route = topology_route
         self.live_specs = None
         self.radial_route = "not evaluated"
         if radial_config.tabulate_radial and graph.num_bonds:
             from .omat_live_radial import RadialGrid, prepare_message
+            from types import SimpleNamespace
 
+            # Public dataset calls often prepare an independent topology for each
+            # batch. Reuse the existing, versioned, bounded fixed radial metadata
+            # without retaining any topology, features or learned coefficients.
+            token = graph.device, torch.cuda.current_stream(graph.device).cuda_stream
+            store = owner._basis_reuse
+            if getattr(previous_radial_grid, "token", token) != token:
+                previous_radial_grid = None
+            if previous_radial_grid is None and store is not None and token == store.token:
+                previous_radial_grid = store
             self.radial_grid = RadialGrid(owner.execution.model, graph, species, radial_config,
                                          native_radial=owner.native.radial_embedding, previous=previous_radial_grid)
+            grid = self.radial_grid
+            grid.token = token
+            owner._basis_reuse = None
+            if radial_config.training_execution == "auto" and radial_config.radial_basis_cache_bytes:
+                owner._basis_reuse = SimpleNamespace(token=token, fixed=grid.fixed,
+                    _geometry=grid._geometry, attrs=grid.attrs, radii=grid.radii, inverse=grid.inverse)
             if radial_config.radial_message_schedule == "projected":
                 tile = owner.check_training()["adjoint_tile"]
                 self.live_specs = tuple(prepare_message(spec, joint_mixed=radial_config.joint_mixed,
-                    adjoint_tile=tile) for spec in self.specs)
+                    adjoint_tile=tile, accelerated=radial_config.training_execution == "auto") for spec in self.specs)
 
     def _stress(self, vectors, derivative, cell):
         if self._virial is None:
@@ -540,6 +644,7 @@ class _PreparedTraining:
         return dict(**asdict(self.radial_config), canonical_parameters=self.model._mapping["parameters"],
             half_bonds=self.graph.num_bonds, first_message="polynomial" if self.radial_route == "table" else "direct",
             radial_route=self.radial_route,
+            topology_route=self.topology_route,
             radial_counts={} if self.radial_grid is None else dict(self.radial_grid.last_counts),
             radial_basis_cache={} if self.radial_grid is None else self.radial_grid.basis_cache_info(),
             radial_coefficient_dtype="float64" if self.radial_grid is not None else None,
@@ -575,6 +680,15 @@ def prepare_omat_training(model, data, *, topology=None, reciprocal_shift_atol_A
 
     if not isinstance(model, OMatTrainHP):
         raise TypeError("Construct OMatTrainHP before preparing its training graph")
+    embedded_topology = data["omat_topology"] if "omat_topology" in data else None
+    if embedded_topology is not None:
+        if not isinstance(embedded_topology, OMatTrainingTopology):
+            raise TypeError("omat_topology must be a validated OMatTrainingTopology snapshot")
+        if topology is not None and topology is not embedded_topology:
+            raise ValueError("Explicit topology conflicts with the batch's omat_topology")
+        if topology is None and model.training_config.topology_schedule == "directed":
+            raise ValueError("Rebuild the dataset with topology_schedule='directed' for the directed route")
+        topology = embedded_topology
     radial_config = replace(model.training_config, **{key: value for key, value in dict(
         tabulate_radial=tabulate_radial, min_bond_A=min_bond_A, intervals=intervals,
         radial_table_layout=radial_table_layout, radial_pair_sharing=radial_pair_sharing,
@@ -606,6 +720,8 @@ def prepare_omat_training(model, data, *, topology=None, reciprocal_shift_atol_A
     species = attrs.argmax(-1)
     numbers = model.native.atomic_numbers.index_select(0, species)
     if topology is None:
+        if "edge_index" not in data or "unit_shifts" not in data:
+            raise ValueError("Supply a preprocessed OMat batch or complete directed edges and unit_shifts")
         if data["edge_index"].dtype not in (torch.int32, torch.int64):
             raise ValueError("OMat edge indices must be integers")
         source, receiver = data["edge_index"].detach().to(device=sample.device, dtype=torch.long)
@@ -618,14 +734,15 @@ def prepare_omat_training(model, data, *, topology=None, reciprocal_shift_atol_A
     else:
         if not isinstance(topology, OMatTrainingTopology):
             raise TypeError("topology must be a validated OMatTrainingTopology snapshot")
-        graph = topology._device_graph(sample.device)
+        graph = topology._device_graph(sample.device, accelerated=radial_config.training_execution=="auto")
         if not torch.equal(graph._numbers, numbers) or not torch.equal(graph._batch, batch):
             raise ValueError("OMat topology must match the current batch's species and atom order")
     _, rows = graph._model_species(tuple(model.native.atomic_numbers.tolist()))
     if model.training_config.species_linear_schedule == "batched":
-        rows = PackedSpeciesRows(rows, graph.num_atoms)
+        rows = PackedSpeciesRows(rows, graph.num_atoms,
+                                 accelerated=radial_config.training_execution == "auto")
     return _PreparedTraining(model, graph, positions, cell, attrs, species, rows, reciprocal_shift_atol_A, radial_config,
-                             _previous_radial_grid)
+                             _previous_radial_grid, topology_route="preprocessed" if topology is not None else "directed")
 
 
 __all__ = ["OMatTrainHP", "OMatTrainingConfig", "OMatTrainingTopology", "prepare_omat_training"]

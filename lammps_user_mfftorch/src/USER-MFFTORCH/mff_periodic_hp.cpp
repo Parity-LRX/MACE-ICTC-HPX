@@ -120,6 +120,9 @@ class MFFPeriodicHP::Impl {
     if (py::hasattr(backend, "begin_native_topology_rebuild"))
       begin_topology_rebuild = backend.attr("begin_native_topology_rebuild");
     else begin_topology_rebuild = py::none();
+    if (py::hasattr(backend, "select_native_periodic_topology"))
+      select_periodic_topology = backend.attr("select_native_periodic_topology");
+    else select_periodic_topology = py::none();
     if (py::hasattr(backend, "configure_native_adjacency_retirement")
         && py::hasattr(backend, "finish_native_adjacency_retirement")) {
       configure_adjacency_retirement = backend.attr("configure_native_adjacency_retirement");
@@ -158,6 +161,7 @@ class MFFPeriodicHP::Impl {
 
   py::object from_dlpack, to_dlpack, set_topology, evaluate, evaluate_empty;
   py::object begin_topology_rebuild;
+  py::object select_periodic_topology;
   py::object configure_adjacency_retirement, finish_adjacency_retirement;
   int depth, max_width;
   std::vector<int> widths;
@@ -212,6 +216,17 @@ int MFFPeriodicHP::max_feature_width() const { return impl_->max_width; }
 std::vector<int> MFFPeriodicHP::feature_widths() const { return impl_->widths; }
 bool MFFPeriodicHP::multilayer_boundary_capable() const { return impl_->multilayer_boundary; }
 bool MFFPeriodicHP::prefers_host_topology() const { return impl_->host_topology; }
+
+bool MFFPeriodicHP::select_periodic_host_topology(int64_t atoms, int64_t half_bonds) {
+  if (!impl_->host_topology) return false;
+  py::gil_scoped_acquire lock;
+  try {
+    return impl_->select_periodic_topology.is_none()
+        || impl_->select_periodic_topology(atoms, half_bonds).cast<bool>();
+  } catch (const py::error_already_set& error) {
+    throw std::runtime_error(error.what());
+  }
+}
 
 void MFFPeriodicHP::prepare_topology_rebuild() {
   if (!impl_->host_topology) return;

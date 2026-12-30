@@ -186,13 +186,14 @@ class NormalizedSiLU(torch.autograd.Function):
     """Keep only normalization inputs for the unchanged affine-LN/SiLU jets."""
 
     @staticmethod
-    def forward(ctx, value, slope, curve, weight, bias, eps):
+    def forward(ctx, value, slope, curve, weight, bias, eps, single_warp=False):
         xs = tuple(x.contiguous() for x in (value, slope, curve))
         ys = _tensors(xs)
         rows, width = value.shape
         shift = weight if bias is None else bias
+        ctx.warps = 1 if single_warp and width == 64 else 4
         _normalized[(rows,)](*xs, weight, shift, *xs, *ys, shift, shift, width, eps,
-                            bias is not None, False, triton.next_power_of_2(width), True)
+                            bias is not None, False, triton.next_power_of_2(width), True, num_warps=ctx.warps)
         ctx.save_for_backward(*xs, weight, shift)
         ctx.has_bias, ctx.eps = bias is not None, eps
         ctx.set_materialize_grads(False)
@@ -207,5 +208,6 @@ class NormalizedSiLU(torch.autograd.Function):
         dw = torch.empty_like(x)
         db = torch.empty_like(x) if ctx.has_bias else dw
         _normalized[(rows,)](*xs, weight, shift, *_cotangents(xs, gradients), *result, dw, db, width,
-                            ctx.eps, ctx.has_bias, True, triton.next_power_of_2(width), True)
-        return *result, dw.sum(0), db.sum(0) if ctx.has_bias else None, None
+                            ctx.eps, ctx.has_bias, True, triton.next_power_of_2(width), True, num_warps=ctx.warps)
+        grads = (*result, dw.sum(0), db.sum(0) if ctx.has_bias else None, None)
+        return (*grads, None) if len(ctx.needs_input_grad) == 7 else grads

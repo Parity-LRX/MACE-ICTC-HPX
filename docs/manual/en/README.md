@@ -4,7 +4,7 @@ English · [简体中文](../README.md)
 
 HPX stands for **High Performance Extreme**. This manual covers installation, model preparation, Python training and inference, and the dedicated LAMMPS GPU interface for atomistic simulation.
 
-The public 0.1.0 repository is named `MACE-ICTC-HPX`. The pip distribution remains `ictc-o3-hp`, and the Python package remains `mace_ictc` for compatibility with existing imports and checkpoints.
+The repository is named `MACE-ICTC-HPX`. The pip distribution remains `ictc-o3-hp`, and the Python package remains `mace_ictc` for compatibility with existing imports and checkpoints.
 
 ## Reading guide
 
@@ -22,7 +22,7 @@ The public 0.1.0 repository is named `MACE-ICTC-HPX`. The pip distribution remai
 | [Complete Python API reference](../../HP_API.en.md) | Parameters, layouts, derivative coverage and advanced schedules |
 
 For a first deployment, read the installation chapter and run the [complete LAMMPS example](../../../examples/lammps/README.en.md). With an existing model and LAMMPS binary, start with the [dedicated interface](lammps.md). MH-1 users can go directly to its [model-specific chapter](mh1.md).
-OMat-0 users can go directly to the [OMat-0 chapter](omat0.md), which covers live-table HPX training of canonical parameters and frozen HPX inference.
+OMat-0 users can go directly to the [OMat-0 chapter](omat0.md), which distinguishes native training from frozen HPX inference.
 
 ## Terminology
 

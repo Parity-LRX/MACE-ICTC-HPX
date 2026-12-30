@@ -25,17 +25,23 @@ def _raw(x, bank, index, plan, mode=0, grad=None, tangent=None, bank_tangent=Non
         count = features.size(0)
         if count:
             kernel[(triton.cdiv(count * channels, 128),)](features, bank, cotangent, direction, ha, species,
-                output, count, channels, mode, tangent is not None, bank_tangent is not None, 128, False,
+                output, count, channels, mode, tangent is not None, bank_tangent is not None, 128,
+                2 if plan.get("components") else False,
                 num_warps=4, enable_fp_fusion=True)
 
     if mode == 2:
+        from .species_circuit import _tile_rows
+
         tile = max(256, (_BANK_GRAD_WORKSPACE_BYTES // (paths * channels * x.element_size())) // 256 * 256)
+        optimized = plan.get("training_execution", "auto") != "legacy"
+        order = _tile_rows(index, bank.size(0), tile) if optimized else None
         out = torch.zeros_like(bank)
         for start in range(0, nodes, tile):
             end = min(nodes, start + tile)
             scratch = x.new_empty(paths, end - start, channels)
             launch(x[start:end], g[start:end], h[start:end], index[start:end], scratch)
-            out.add_(reduce_bank(scratch, index[start:end], bank.size(0)))
+            out.add_(reduce_bank(scratch, index[start:end], bank.size(0),
+                                 accelerated=optimized, ordered=None if order is None else order[start//tile]))
             del scratch
         return out
 
@@ -49,7 +55,8 @@ def _reference(x, bank, index, plan):
 
     channels = bank.size(1)
     lmax = int(plan["input_size"]**.5) - 1
-    native = _so3_flat_to_mace_features(x, channels, lmax) @ plan["q"]
+    native = ((x.reshape(x.size(0),-1,channels).transpose(1,2) if plan.get("components")
+               else _so3_flat_to_mace_features(x, channels, lmax)) @ plan["q"])
     parts = reference(native, bank, index, plan).split(plan["sizes"], dim=-1)
     return torch.cat([(part @ q.T).reshape(x.size(0), channels * part.size(-1))
                       for part, q in zip(parts, plan["qout"])], dim=-1)

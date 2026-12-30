@@ -6,7 +6,7 @@ whole-network entrypoints are exposed in ``mace_ictc.hp``. The package name
 is retained for checkpoint compatibility; no O2U1 package is required.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 import torch
 if not hasattr(torch, "compiler"):

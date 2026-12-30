@@ -107,6 +107,18 @@ This stress is in eV/Å³. LAMMPS pressure requires the corresponding sign and b
 
 Frozen inference uses FP32 node matrices, FP64 energy accumulation and ordinary dynamic CUDA launches. The default route uses no CUDA Graphs, TF32 or BF16 compensation. Training uses live-weight plans rather than frozen inference tables.
 
+`radial_bank='auto'` accepts arbitrary combinations from the full element vocabulary and prepares coefficients for occupied directed element pairs. Per-layer edge counts, pairs present in receiver prefixes and available device memory select full projected tables, projection blocks or the original compact edge calculation. Blocks borrow the original gate workspace. Compact coefficients move to the host only when their device allowance is insufficient. `HPX_MH1_PAIR_CACHE_BYTES` explicitly sets the compact-cache limit, initially 512 MiB; without an explicit limit, larger compact banks may remain on the GPU according to available memory. `HPX_MH1_PAIR_BLOCK_BYTES` limits projection blocks, normally to 128 MiB. Compatible complete-local two-layer MH-1 plans may borrow the original gate-and-adjoint scratch allowance to retain fused node execution with larger element-pair banks. The enlarged blocks serve occupied central-species rows and never exceed that original scratch allowance. Explicit block limits, real ownership pages and halos retain their preceding rules. The internal field `inference._plan.radial_storage` of the low-level plan records the route, occupied pair count and host, device and projection-workspace bytes. Prepare a new graph after species or neighbor changes; equal species counts do not justify reusing old topology.
+
+Eligible complete-local device-blocked plans project only the element-pair and radial-interval combinations occupied by the current frame. Indices, compact coefficients and projection results share the original temporary arena. Each sweep rebuilds its workset and reads a small interval prefix back to the host. Dense occupancy or insufficient workspace selects the original full-interval projection. `HPX_MH1_OCCUPIED_CELLS=0` independently disables interval compaction while retaining node fusion and receiver-adjoint optimizations. `radial_storage.occupied_projection_eligible` reports plan eligibility; the actual layout is still selected from live coordinates on each evaluation.
+
+Compatible complete-local MH-1 plans enable frozen node, interlayer projection and readout fusion by default. Python `auto` and `speed` use the same kernels. Complete-local compact radial tables also use frozen node VJPs; real ownership pages, halos and exchanges retain their existing schedules. Training models and training graphs remain separate.
+
+Full projected tables use 10,752-row node pages by default; blocked projection keeps its original 1,024-row pages. The optional activation cache is capped at 1,792 MiB and is reduced after reserving the original whole-model workspace and return buffers. Vector-packed coefficient copies are capped at 768 MiB and available device memory; otherwise the original layout remains active. `radial_storage.vector_pack_bytes` reports the actual additional coefficient storage.
+
+Eligible complete-local two-layer graphs above the original 64 MiB packed-edge allowance can assemble edge records within each CUDA block and share geometry in the original receiver-neighbor order, without adding a graph-wide edge cache. This route reuses vector-packed radial tables and the existing node fusion. Ownership pages, MPI and graphs outside its index or layout guards retain their original operators. `HPX_MH1_SPLINE_ARCS=0` disables both the original packed layout and this block-local sharing.
+
+Set `HPX_PRETRAINED_FUSION=0` to disable automatic fusion defaults while retaining explicit low-level settings. `HPX_MH1_NODE_PAGE`, `HPX_MH1_NODE_CACHE_BYTES` and `HPX_MH1_SPLINE_PACK_BYTES` override complete-local node rows, activation-cache bytes and vector-pack allowance. Preparation snapshots settings per plan without changing the process environment. `prepare_inference(...).diagnostics()['frozen_fusion']` reports installed node operators, the interlayer bridge and coefficient layout; `schedule='direct'` alone does not establish fusion.
+
 ## 5. Energy/force fine-tuning
 
 The following example uses one structure carrying `REF_energy` and `REF_forces`. Units are eV and eV/Å. Total-energy targets must use a baseline consistent with the checkpoint's E0, head and scale/shift.
@@ -178,11 +190,11 @@ The cache retains fixed basis information; learned network values are evaluated 
 
 The lower-level `prepare_mh1_training` function also exposes `tabulate_radial=False` for direct radial-basis evaluation. This keyword belongs to that function, not to `FoundationTrainHP.prepare_training_graph`.
 
-Inference and table-based training default to `min_bond_A=0.05` Angstrom. Pass another positive lower bound, such as `min_bond_A=0.5`, explicitly when preparing a plan. Bonds below the selected bound use the original radial formulas.
+From `0.2.17.dev16`, inference and table-based training default to `min_bond_A=0.05` Angstrom. Pass `min_bond_A=0.5` explicitly when preparing a plan to retain the previous lower bound. Bonds below the selected bound retain original-radial fallback.
 
-MH-1 training fuses density normalization, residual addition and their first/mixed second pullbacks by default. Radial-network FP64 value, slope and curvature maps use separate GEMMs sharing one promoted live weight, avoiding a retained concatenated input copy. These defaults apply independently of element and atom counts. The complete element library, canonical parameters and checkpoint format are retained; learned radial coefficients are rebuilt from current parameters every step.
+Starting with `0.2.17.dev15`, MH-1 training fuses density normalization, residual addition and their first/mixed second pullbacks by default. Radial-network FP64 value, slope and curvature maps use separate GEMMs sharing one promoted live weight, avoiding a retained concatenated input copy. These defaults apply independently of element and atom counts. The complete element library, canonical parameters and checkpoint format are retained; learned radial coefficients are rebuilt from current parameters every step.
 
-The schedules can be selected independently with `FoundationTrainingConfig`. To use native normalization and stacked linear maps:
+The schedules can be selected independently with `FoundationTrainingConfig`. To restore the earlier normalization and stacked linear implementation for diagnostics or an existing workflow:
 
 ```python
 from mace_ictc.interfaces.foundation_training import FoundationTrainingConfig
@@ -194,6 +206,10 @@ prepared = training_model.prepare_training_graph(mace_batch)
 ```
 
 The defaults are `density_normalization='fused'` and `radial_linear_schedule='split'`. These are training-model configuration fields, not `prepare_training_graph` keywords. The denominator remains a live function of density, alpha and beta, including their parameter gradients. Energy, including ZBL, still accumulates in FP64. Kernels compile for the current CUDA device without an A100-specific SM selection.
+
+`FoundationTrainingConfig(training_execution='auto')` selects compatible degree-major node fusions and training adjoint schedules by default, retaining the complete element bank and all heads. Set `training_execution='legacy'` to restore the preceding node, radial-coordinate and adjoint implementation. Node ordering and reduction metadata are rebuilt for the current training graph. Linear weights, radial coefficients and SC weights remain live functions of the current canonical parameters, including complete energy-and-force-loss parameter gradients.
+
+The automatic training path also composes adjacent live linear maps in compatible two-layer structures, rebuilding the effective matrices on every forward. Large radial tables can share the central value, slope and curvature of adjacent quintic polynomials to reduce projected rows and resident coefficients. All quintic terms and the interpolation lower bound are retained. A generated SC kernel can jointly reduce energy- and force-loss parameter contributions. Canonical parameters, heads and checkpoint formats are unchanged; `training_execution='legacy'` remains available.
 
 ## 7. Save and resume fine-tuning
 

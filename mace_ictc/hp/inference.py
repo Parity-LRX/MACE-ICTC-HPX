@@ -17,6 +17,10 @@ class PreparedInference(RollingCapacityInference):
     def with_graph(self, graph, positions):
         super().with_graph(graph, positions)
         core = getattr(self.backend, "_capacity_backend", self.backend)
+        # Python graph replacement can change the active vocabulary while
+        # retaining the checkpoint adapter. Refresh the lazy page estimate
+        # without rescanning the graph's atom array or changing LAMMPS types.
+        core._capacity_elements = len(graph._species)
         numbers = self.graph._numbers.detach().cpu().long()
         counts = torch.bincount(numbers).double()
         offsets = torch.zeros_like(counts)
@@ -34,13 +38,26 @@ class PreparedInference(RollingCapacityInference):
             capacity_multilayer_schedule=getattr(self.backend, "capacity_multilayer_schedule", None),
             capacity_state_storage=getattr(self.backend, "capacity_state_storage", None),
             automatic_schedule_reason=getattr(self.backend, "capacity_schedule_reason", None))
+        pending = False
         if self.controller is None:
-            info["schedule"] = "full_graph" if self.backend.execution_profile == "speed" else "pending"
-            if self.backend.execution_profile == "speed":
+            pending = (self.backend.execution_profile != "speed"
+                       and self.backend.__dict__.get("_native_single_direct") is None)
+            info["schedule"] = "pending" if pending else "full_graph"
+            if not pending:
                 info.update(actual_plan_ready=self.backend.graph is not None,
                             page_preparation="full graph prepared by with_graph")
         elif "schedule" not in info:
             info["schedule"] = "direct" if info["tiles"] == 1 else "receptive_field_tiles"
+        admission = self.backend.__dict__.get("_auto_complete_admission")
+        if admission is not None:
+            info["auto_complete_admission"] = dict(admission)
+        core = getattr(self.backend, "_capacity_backend", self.backend)
+        if core.kind in ("omat", "mh1"):
+            from ..interfaces.frozen_policy import diagnostics
+
+            # Lazy graph replacement may leave the previous core plan resident.
+            plan = None if pending else getattr(core, "plan" if core.kind == "omat" else "_mh1_plan", None)
+            info["frozen_fusion"] = diagnostics(plan)
         return info
 
     @torch.no_grad()

@@ -10,11 +10,12 @@ Explicit device callers retain their established, unnegotiated fast path.
 """
 
 import os
+from dataclasses import dataclass
 
 from .domain_capacity_budget import domain_capacity_bounds
 
 
-def multilayer_direct_budget_metadata(backend):
+def multilayer_direct_budget_metadata(backend, *, wide_prefix=False):
     """Describe the qualified complete-model path using shapes alone.
 
     A complete block does not allocate rolling checkpoints or cached page
@@ -27,7 +28,7 @@ def multilayer_direct_budget_metadata(backend):
     try:
         from .layer_checkpoint_capacity import _validate_layer_checkpoint_backend
 
-        _validate_layer_checkpoint_backend(backend)
+        _validate_layer_checkpoint_backend(backend, wide_prefix=wide_prefix)
         native = backend.native
         maps = (*native.product_maps, *native.message_maps, *native.linear_ups)
         map_width = 0
@@ -88,6 +89,104 @@ def _direct_peak(metadata, *, nodes, owners, edges, angular_size, widths,
     return dict(neural_bytes=neural, graph_bytes=graph, geometry_bytes=geometry,
                 topology_build_bytes=topology, additional_peak_bytes=peak,
                 receiver_rows=receivers)
+
+
+@dataclass(frozen=True)
+class NativePrefixPages:
+    """One-hop pages with CPU prefix fields and no rank-wide GPU exchange."""
+
+    metadata: dict
+    widths: tuple
+    release_scratch: bool
+    available: int
+    diagnostics: dict
+
+    def peak(self, owners, nodes, edges):
+        # Every replay is a prefix of the same full adjoint. Bound it by
+        # the full local evaluation including halo fields and graph setup.
+        return _direct_peak(self.metadata, nodes=nodes, owners=owners, edges=edges,
+                            angular_size=16, widths=self.widths, transport=0, private=0,
+                            release_scratch=self.release_scratch)["additional_peak_bytes"]
+
+    def fits(self, page):
+        from .native_capacity_budget import NativeCapacityBudgetExhausted
+
+        nodes, core, source = page[:3]
+        required = self.peak(core, nodes.numel(), source.numel())
+        if required > self.available and core == 1:
+            raise NativeCapacityBudgetExhausted(dict(self.diagnostics,
+                reason="indivisible_page", required_page_bytes=required))
+        return required <= self.available
+
+
+def single_rank_prefix_bounds(backend, *, nodes, edges, owners, limit):
+    """Budget a wide native D>=3 graph without changing its prefix schedule."""
+    from .native_capacity_budget import NativeCapacityBudgetExhausted, cuda_memory_snapshot
+
+    if nodes <= 0 or edges <= 0:
+        return owners, limit, None
+    metadata = multilayer_direct_budget_metadata(backend, wide_prefix=True)
+    if metadata is None:
+        return owners, limit, None
+    memory = cuda_memory_snapshot(backend.device)
+    idle = max(0, memory.torch_reserved_bytes-memory.torch_allocated_bytes)
+    reusable = min(memory.total_bytes, memory.driver_free_bytes+idle)
+    reserve = max(512 << 20, reusable//8) + max(64*nodes, 2*edges)
+    available = reusable - reserve - 60*nodes
+    info = dict(policy="native_ordinary_wide_prefix", channels=backend.native.channels,
+                depth=backend.depth, num_atoms=nodes, half_bonds=edges,
+                nominal_tile_atoms=owners, nominal_max_tile_atoms=limit,
+                available_working_bytes=available, headroom_bytes=reserve,
+                future_output_bytes=60*nodes)
+    budget = NativePrefixPages(metadata, tuple(backend.exchange_widths),
+                               os.environ.get("ICTC_HP_RELEASE_ADJOINT_SCRATCH", "1") == "1",
+                               available, info)
+    required = budget.peak(nodes, nodes, edges)
+    admitted = required <= available
+    info.update(direct_peak_bytes=required, direct_block_admitted=admitted,
+                route="direct" if admitted else "layer_owner_pages")
+    if admitted:
+        return nodes, nodes, budget
+    if nodes == 1 or budget.peak(1, 1, 0) > available:
+        raise NativeCapacityBudgetExhausted(dict(info, reason="no_page_workspace"))
+    # Skip impossible bisection levels, then test each actual one-hop graph.
+    # Limit by bytes, not a fixed halo ratio which can reject valid dense cores.
+    core = (nodes+1)//2
+    while core > 1 and budget.peak(core, core, 0) > available:
+        core = (core+1)//2
+    return core, nodes, budget
+
+
+def single_rank_rolling_bounds(backend, *, nodes, edges, owners, limit):
+    """Admit an oversized native graph only if its full adjoint fits.
+
+    The caller selects automatic single-rank rolling plans after native
+    topology upload. No projections cross ranks and no MPI buffers are due.
+    A rejection keeps the existing one-hop page schedule and its bounds.
+    """
+    if nodes <= owners or edges <= 0:
+        return owners, limit, None
+    metadata = multilayer_direct_budget_metadata(backend)
+    if metadata is None:
+        return owners, limit, None
+    from .native_capacity_budget import cuda_memory_snapshot
+
+    peak = _direct_peak(metadata, nodes=nodes, owners=nodes, edges=edges,
+        angular_size=(backend.native.degree+1)**2, widths=tuple(backend.exchange_widths),
+        transport=0, private=0,
+        release_scratch=os.environ.get("ICTC_HP_RELEASE_ADJOINT_SCRATCH", "1") == "1")
+    memory = cuda_memory_snapshot(backend.device)
+    idle = max(0, memory.torch_reserved_bytes - memory.torch_allocated_bytes)
+    reusable = min(memory.total_bytes, memory.driver_free_bytes + idle)
+    reserve = max(512 << 20, reusable//8) + max(64*nodes, 2*edges)
+    available = reusable - reserve - 60*nodes
+    admitted = peak["additional_peak_bytes"] <= available
+    info = dict(policy="native_ordinary_multilayer", direct_block_admitted=admitted,
+                nominal_tile_atoms=owners, nominal_max_tile_atoms=limit,
+                direct_peak_bytes=peak["additional_peak_bytes"], available_working_bytes=available,
+                headroom_bytes=reserve, future_output_bytes=60*nodes,
+                route="direct" if admitted else "layer_rolling_owner_pages")
+    return (nodes, max(limit, nodes), info) if admitted else (owners, limit, info)
 
 
 def multilayer_host_workspace_tier(metadata, *, page_nodes, page_owners, page_edges,

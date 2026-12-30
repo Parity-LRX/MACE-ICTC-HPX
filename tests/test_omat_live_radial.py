@@ -409,3 +409,111 @@ def test_projected_compression_is_default_and_direct_override_is_available():
                     {"radial_basis_cache_bytes": True}, {"radial_basis_cache_bytes": 1.5}):
         with pytest.raises((ValueError, TypeError)):
             OMatTrainingConfig(**options)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dense_exact_mean_cache_covers_unseen_elements_distances_and_graph(monkeypatch):
+    from mace_ictc.interfaces.omat_live_radial import _View
+
+    model = _agnesi_model()
+    radial = model.radial_embedding
+    with torch.no_grad():
+        radial.distance_transform.covalent_radii[16] = 1.75
+    config = OMatTrainingConfig(tabulate_radial=True, min_bond_A=.5, intervals=17)
+    _, radii, kinds, graph = _fixture(model)
+    grid = RadialGrid(model,graph,torch.zeros_like(kinds),config,native_radial=radial)
+    grid.for_distances(radii).basis(model)
+    info = grid.basis_cache_info()
+    assert info["layout"] == "dense" and info["rows"] == 3*18
+    assert info["retained_bytes"] == grid.fixed.values.nbytes+grid.fixed.dense_metadata
+    assert info["retained_bytes"] <= config.radial_basis_cache_bytes
+    assert grid.fixed.keys is None and grid.fixed.ages is None
+    assert grid.pairs.numel() == 1
+    other = SimpleNamespace(_source=graph._source.flip(0),_receiver=graph._receiver.flip(0))
+    second = RadialGrid(model,other,kinds,config,previous=grid,native_radial=radial)
+    coords = (radii.flip(0)+.132).contiguous()
+    exact = RadialGrid(model,other,kinds,config,basis_cache_bytes=0)
+    expected = exact.for_distances(coords).basis(model)
+    assert second.pairs.numel() == 3
+
+    def unreachable(*args, **kwargs):
+        raise AssertionError("An unseen mean/interval triggered a second fixed-basis evaluation")
+
+    with monkeypatch.context() as mock:
+        mock.setattr(_View, "_basis", unreachable)
+        result = second.for_distances(coords).basis(model)
+    assert second.basis_cache_info()["hits"] == second.last_counts["knots"]
+    for a,b in zip(result,expected,strict=True):
+        torch.testing.assert_close(a,b,atol=0,rtol=0)
+    # Exact-fit admission counts both geometry and the complete address vectors.
+    for amount,layout in ((info["retained_bytes"],"dense"),(info["retained_bytes"]-1,"lru")):
+        limited = RadialGrid(model,other,kinds,config,basis_cache_bytes=amount,native_radial=radial)
+        values = limited.for_distances(coords).basis(model)
+        assert limited.basis_cache_info()["layout"] == layout
+        assert limited.basis_cache_info()["retained_bytes"] <= amount
+        for a,b in zip(values,expected,strict=True):
+            torch.testing.assert_close(a,b,atol=0,rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dense_exact_mean_rechecks_bessel_update_and_trainability():
+    model = _agnesi_model()
+    radial = model.radial_embedding
+    grid,radii,_,_ = _fixture(model, native_radial=radial)
+    before = grid.for_distances(radii).basis(model)
+    assert grid.basis_cache_info()["layout"] == "dense"
+    fn = radial.bessel_fn
+    with torch.no_grad():
+        fn.bessel_weights.mul_(1.1)
+    values = grid.for_distances(radii).basis(model)
+    exact,_,_,_ = _fixture(model,cache_bytes=0)
+    expected = exact.for_distances(radii).basis(model)
+    assert grid.basis_cache_info()["invalidations"] == 1
+    assert not torch.equal(before[0],values[0])
+    for a,b in zip(values,expected,strict=True):
+        torch.testing.assert_close(a,b,atol=0,rtol=0)
+    frequencies = nn.Parameter(fn.bessel_weights.clone())
+    del fn.bessel_weights
+    fn.register_parameter("bessel_weights",frequencies)
+    value, slope, curve = grid.for_distances(radii).basis(model)
+    assert grid.fixed.values is None and grid.fixed.dense_metadata == 0
+    assert grid.basis_cache_info()["bypass_reason"] == "trainable radial parameters"
+    grad, = torch.autograd.grad((value+slope+curve).sum(), frequencies)
+    assert bool(torch.isfinite(grad).all()) and float(grad.abs().max()) > 0
+
+
+def test_training_execution_requires_explicit_supported_name():
+    assert OMatTrainingConfig().training_execution == "auto"
+    assert OMatTrainingConfig(training_execution="legacy").training_execution == "legacy"
+    for value in ("enabled", True, None):
+        with pytest.raises(ValueError, match="training_execution"):
+            OMatTrainingConfig(training_execution=value)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_legacy_uses_original_lru_and_stream_changes_bypass_mutable_cache():
+    model = _agnesi_model()
+    radial = model.radial_embedding
+    grid, radii, species, graph = _fixture(model, native_radial=radial)
+    config = OMatTrainingConfig(tabulate_radial=True, min_bond_A=.5, intervals=384,
+                                training_execution="legacy")
+    old = RadialGrid(model, graph, species, config, native_radial=radial)
+    expected = old.for_distances(radii).basis(model)
+    assert old.basis_cache_info()["layout"] == "lru"
+    old.for_distances(radii).basis(model)
+    assert old.basis_cache_info()["hits"] == old.last_counts["knots"]
+
+    original = torch.cuda.current_stream(radii.device)
+    grid.token = radii.device, original.cuda_stream
+    grid.for_distances(radii).basis(model)
+    cache = grid.fixed.values
+    previous = grid.basis_cache_info()
+    stream = torch.cuda.Stream(device=radii.device)
+    stream.wait_stream(original)
+    with torch.cuda.stream(stream):
+        result = grid.for_distances(radii).basis(model)
+        assert grid.last_counts["basis_cache"]["bypass_reason"] == "different CUDA stream"
+        assert grid.fixed.values is cache and grid.basis_cache_info() == previous
+    original.wait_stream(stream)
+    for actual, reference in zip(result, expected, strict=True):
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)

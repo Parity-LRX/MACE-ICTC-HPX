@@ -2,7 +2,7 @@
 
 HPX stands for **High Performance Extreme**.
 
-**Public release 0.1.0.** New HPX implementations are available under the
+**Release 0.2.0.** New HPX implementations are available under the
 [PolyForm Noncommercial 1.0.0 license](LICENSE). Earlier MIT-licensed code and
 third-party components retain their original licenses, as described in
 [LICENSE_SCOPE.md](LICENSE_SCOPE.md).
@@ -227,15 +227,7 @@ Trainable banks and higher derivatives keep the differentiable route.
 capacity inference both use this optimization; `gate_cache_bytes` controls
 their gate-memory tradeoff independently. Configuration never freezes weights.
 
-HPX radial-table preparation defaults to **0.05 Angstrom** for ordinary models,
-MH-1 and OMat-0, including native `mff/torch/kk` deployment and table-based
-training. Explicit `lower`, `min_bond_A`, `--min-bond-distance` and LAMMPS
-`radial_lower` values override this bound. OMat-0 training defaults to live
-radial compression: each forward rebuilds differentiable coefficients from the
-current canonical weights in FP64, then supplies FP32 coefficients and features
-to the projected-message kernels. Energy accumulation, including E0 and ZBL,
-uses FP64. Bonds below the selected lower bound use the original direct radial
-formulas. Set `tabulate_radial=False` to select direct OMat-0 training explicitly.
+From `0.2.17.dev16`, HPX radial-table preparation defaults to **0.05 Angstrom** for ordinary models, MH-1 and OMat-0 inference, including native `mff/torch/kk` deployment. Ordinary and MH-1 table-based training use the same default. Explicit `lower`, `min_bond_A`, `--min-bond-distance` and LAMMPS `radial_lower` values override it; use `0.5` to request the previous high-performance table domain. Shorter bonds retain direct radial evaluation. OMat-0 training uses its original radial network.
 
 ## Frozen OMat inference
 
@@ -281,11 +273,11 @@ tensor products where supported. Prepared packages contain the constants and
 frozen weights needed for energy-and-force inference while preserving the
 checkpoint schema. Keep each `.pt2` package with its metadata sidecar.
 
-Re-export an existing `.pt2` package to adopt a new execution plan. The
-AOTInductor exported-core route described here returns energy and forces.
-The dedicated native LAMMPS route also supports global stress and virial for
-pressure and NPT dynamics. Follow the [LAMMPS guide](docs/manual/en/lammps.md)
-for build requirements, element mapping, ownership masks and distributed halos.
+Updating Python source does not update an existing compiled package: re-export
+the model to adopt a new execution plan. Eager qualification does not establish
+AOTI or LAMMPS performance for every architecture. Deployment currently
+supports energy and force; follow the LAMMPS guide for build requirements,
+element mapping, ownership masks, and distributed halos.
 
 ## License
 

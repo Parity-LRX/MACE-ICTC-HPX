@@ -18,7 +18,8 @@ def build_arg_parser():
     parser.add_argument("--hpx-bounded-workspace", action=argparse.BooleanOptionalAction, default=True,
                         help="Bound frozen force intermediates; disable to restore the previous schedule")
     parser.add_argument("--hpx-message-page-edges", type=int, default=None)
-    parser.add_argument("--hpx-node-page", type=int, default=8192)
+    parser.add_argument("--hpx-node-page", type=int, default=None,
+                        help="Override node replay rows; default uses the eligible complete/page schedule")
     parser.add_argument("--hpx-moment-edge-schedule", choices=("indexed", "scan"), default="indexed")
     parser.add_argument("--hpx-interpolation-intervals", type=int, default=None)
     parser.add_argument("--min-bond-distance", type=float, default=DEFAULT_RADIAL_LOWER_A,

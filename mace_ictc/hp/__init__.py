@@ -12,6 +12,7 @@ from .periodic import PeriodicGraph, prepare_periodic
 from .capacity import CapacityInference, prepare_capacity_inference
 from .inference import PreparedInference, prepare_inference
 from ..interfaces.omat_training import OMatTrainHP, OMatTrainingConfig, OMatTrainingTopology, prepare_omat_training
+from ..interfaces.omat_dataset import OMatTrainingDataset, collate_omat_training
 
 
 def load_omat(*args, **kwargs):
@@ -33,4 +34,5 @@ __all__ = [
     "CapacityInference", "prepare_capacity_inference",
     "PreparedInference", "prepare_inference",
     "OMatTrainHP", "OMatTrainingConfig", "OMatTrainingTopology", "prepare_omat_training",
+    "OMatTrainingDataset", "collate_omat_training",
 ]

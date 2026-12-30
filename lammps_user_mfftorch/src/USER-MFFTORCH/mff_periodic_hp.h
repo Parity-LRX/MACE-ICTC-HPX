@@ -40,6 +40,7 @@ class MFFPeriodicHP {
   std::vector<int> feature_widths() const;
   bool multilayer_boundary_capable() const;
   bool prefers_host_topology() const;
+  bool select_periodic_host_topology(int64_t atoms, int64_t half_bonds);
   void prepare_topology_rebuild();
   bool configure_native_adjacency_retirement(int64_t adjacency_bytes, int64_t native_rows, int rank);
   void finish_native_adjacency_retirement();

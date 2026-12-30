@@ -32,6 +32,7 @@ class FoundationTrainingConfig:
     layout: str = "fused_pack"
     radial_linear_schedule: str = "split"
     density_normalization: str = "fused"
+    training_execution: str = "auto"
 
     def __post_init__(self):
         if isinstance(self.training_gate_schedule, list):
@@ -62,6 +63,8 @@ class FoundationTrainingConfig:
             raise ValueError("Radial linear schedule must be stacked or split")
         if self.density_normalization not in ("native", "fused"):
             raise ValueError("Density normalization must be native or fused")
+        if self.training_execution not in ("auto", "legacy"):
+            raise ValueError("MH-1 training execution must be auto or legacy")
         if isinstance(self.message_chunk_edges, bool) or not isinstance(self.message_chunk_edges, int) or self.message_chunk_edges < 1:
             raise ValueError("message_chunk_edges must be a positive integer")
         if isinstance(self.gate_gemm_rows, bool) or not isinstance(self.gate_gemm_rows, int) or self.gate_gemm_rows < 0:
@@ -193,7 +196,7 @@ class LiveProduct(FoundationProduct):
         self.requires_grad_(False)
         object.__setattr__(self, "original", original)
 
-    def forward(self, features, attrs, species):
+    def forward(self, features, attrs, species, *, component_input_grad=False, training_execution="auto"):
         from mace_ictc.models.factorized_contraction import _plan
         from mace_ictc.models.species_circuit import species_circuit
         plan = _plan(self.sc, features)
@@ -210,6 +213,10 @@ class LiveProduct(FoundationProduct):
         bank = torch.cat(banks, -1)
         if self.agnostic:
             species = torch.zeros_like(species)
+        if component_input_grad or training_execution == "legacy":
+            plan = dict(plan, component_input_grad=component_input_grad, training_execution=training_execution)
+            if training_execution == "legacy":
+                plan.pop("compact_adjoint_plan", None)
         output = species_circuit(features, bank, species, plan)
         self.calls += 1
         return torch.cat([part.flatten(1) for part in output.split(plan["sizes"], -1)], -1)
@@ -317,29 +324,57 @@ class FoundationTrainHP(nn.Module):
             pair = native.pair_repulsion_fn(lengths, attrs, torch.stack((src, dst)), native.atomic_numbers)
         else:
             pair = vectors.new_zeros(owned)
+        node_order = getattr(radial_grid, "node_order", None)
+        if node_order is not None:
+            permutation, inverse, src, dst = node_order
+            attrs = attrs.index_select(0, permutation)
+            species = species.index_select(0, permutation)
+            pair = pair.index_select(0, permutation)
         features = native.node_embedding(attrs)
+        bridge = False
+        if node_order is not None:
+            from .mh1_training import live_bridge
+            bridge = live_bridge.supported(native, prepared, self.training_config)
         energies = [pair]
         for index, (layer, convolution, product, original_product) in enumerate(zip(
                 native.interactions, self.convolutions, self.products, native.products)):
-            skip = layer.skip_tp(features)
-            projected = self._linear(features, index, "linear_up")
-            residual = self._linear(projected, index, "linear_res")
+            if bridge:
+                projected = bridge_up if index else self._linear(features, index, "linear_up")
+            else:
+                skip = layer.skip_tp(features)
+                projected = self._linear(features, index, "linear_up")
+            use_degree = False
             if prepared is None:
                 activation = layer.equivariant_nonlin
                 message, density = convolution(projected, harmonics, radial, cutoff, species, src, dst, owned)
             else:
                 convolution = prepared.layers[index]
                 activation = convolution.activation
+                use_degree = cutoff is None and convolution.use_degrees(projected)
                 message, density = convolution(projected, harmonics, radial, cutoff, species, src, dst, owned,
-                                               grid=radial_grid)
+                                               grid=radial_grid, degree=use_degree)
             denominator = density * layer.beta + layer.alpha
-            if self.training_config.density_normalization == "fused":
-                from .mh1_training.density_normalization import normalize_message
-                message = normalize_message(message, denominator, residual)
+            if use_degree:
+                from .mh1_training.degree_gate import live_degrees
+                message = live_degrees(convolution.degree, layer, projected, message, denominator)
             else:
-                message = message / denominator + residual
-            message = layer.reshape(self._linear(activation(message), index, "linear_2"))
-            features = original_product.linear(product(message, attrs, species))
+                residual = self._linear(projected, index, "linear_res")
+                if self.training_config.density_normalization == "fused":
+                    from .mh1_training.density_normalization import normalize_message
+                    message = normalize_message(message, denominator, residual)
+                else:
+                    message = message / denominator + residual
+                message = layer.reshape(self._linear(activation(message), index, "linear_2"))
+            contracted = product(message, attrs, species, component_input_grad=use_degree,
+                                 training_execution=self.training_config.training_execution)
+            if bridge:
+                if index == 0:
+                    bridge_up, energy, bias, readout = live_bridge.first(native, contracted, features)
+                else:
+                    energy = live_bridge.second(native, contracted, heads, bias, readout)
+                energies.append(energy[torch.arange(owned, device=vectors.device), heads])
+                continue
+            features = original_product.linear(contracted)
             if original_product.use_sc:
                 features = features + skip
             if len(native.readouts) != 1:
@@ -349,6 +384,8 @@ class FoundationTrainHP(nn.Module):
         # Cast individual terms before any energy sum. Upcasting the reduced
         # FP32 energy cannot recover cancellation or accumulation roundoff.
         node = torch.stack([value.to(torch.float64) for value in energies]).sum(0)
+        if node_order is not None:
+            node = node.index_select(0, inverse)
         return native.scale_shift(node, heads)
 
     def forward(self, data, training=False, compute_force=True, compute_stress=False, **kwargs):

@@ -189,7 +189,7 @@ def _projected_bank(owner,plan,x):
     return project()
 
 
-def factorized_contractions(owner, x, idx, *, flat=False):
+def factorized_contractions(owner, x, idx, *, flat=False, training_execution="auto"):
     if (torch.compiler.is_compiling() or get_proxy_mode() is not None
             or torch._C._are_functorch_transforms_active() or is_fake(x)):
         return None
@@ -210,12 +210,18 @@ def factorized_contractions(owner, x, idx, *, flat=False):
     if indexed:
         from .species_circuit import species_circuit
         active_plan=plan
+        if training_execution == "legacy":
+            active_plan = dict(plan, training_execution="legacy")
+            active_plan.pop("compact_adjoint_plan", None)
         if getattr(owner,"_compact_circuit_adjoints",False):
             from .partitioned_circuit import compact_plan
-            active_plan=compact_plan(plan)
+            active_plan=compact_plan(active_plan)
         if flat:
             from .flat_species_circuit import flat_species_circuit
 
+            if flat == "components":
+                active_plan = dict(active_plan, components=True)
+                active_plan.pop("compact_adjoint_plan", None)
             return flat_species_circuit(x, bank, idx, active_plan)
         if getattr(owner,'_inference_sc_fusion',False):
             from .frozen_circuit_basis import fused

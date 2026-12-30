@@ -137,14 +137,49 @@ __device__ __forceinline__ float2 gate_and_slope(const float* row,float x) {{
 """
 
 
-@lru_cache(maxsize=None)
-def _extension(specs, xdim, odim, channels, paths, offsets, counts, rows, hdim, bdim, limit, warps, tile, degree,
-               interleave_bonds, native_launch=False, accumulate_angular=False, pack_channel_tail=False,
-               directed=False, receiver_compact=False):
-    from torch.utils.cpp_extension import load_inline
+def _adjacent(source, width):
+    """Select three shared rows and three local rows for live MH-1 quintics."""
+    def replace_index(match):
+        name = match.group(1)
+        return (f"const int64_t row=static_cast<int64_t>({name}>>1)*{3*width};"
+                f"const int gap=({name}&1)*{3*width};")
+    source, count = re.subn(rf"const int64_t row=(?:int64_t|static_cast<int64_t>)\((\w+)\)\*{6*width};",
+                            replace_index, source)
+    if not count or count != source.count("=J[e];"):
+        raise RuntimeError("Unexpected adjacent quintic row layout")
+    for name in ("gate_and_slope", "gate_value"):
+        source = source.replace(name+"(", name+"(gap,")
+        source = _substitute(source, name+"(gap,const float* row", name+"(int gap,const float* row")
+    source = _substitute(source, f"row[{5*width}]", f"row[gap+{5*width}]", 2)
+    source = _substitute(source, f"row[k*{width}]", f"row[(k<3?0:gap)+k*{width}]", 2)
+    if "accumulate_coefficients" in source:
+        source = source.replace("accumulate_coefficients(", "accumulate_coefficients(gap,")
+        source = _substitute(source, "accumulate_coefficients(gap,\n    float* output",
+                             "accumulate_coefficients(int gap,\n    float* output")
+        source = _substitute(source, f"output+base+k*{width}", f"output+base+(k<3?0:gap)+k*{width}")
+    return source
 
+
+def _channel_major(source, tasks):
+    """Keep one channel slab hot while processing adjacent receiver rows.
+
+    Each row still traverses its original CSR interval in the same order.
+    Only the warp-to-task permutation changes. Mask the rounded-up grid before
+    taking a remainder so padded warps cannot wrap onto a valid receiver.
+    """
+    return _substitute(
+        source, "const int64_t task=(static_cast<int64_t>(blockIdx.x)*blockDim.x+threadIdx.x)/32;",
+        f"""const int64_t work=(static_cast<int64_t>(blockIdx.x)*blockDim.x+threadIdx.x)/32;
+if (work>=N*{tasks}) return;
+const int64_t task=work%N*{tasks}+work/N;""")
+
+
+def _sources(specs, xdim, odim, channels, paths, offsets, counts, rows, hdim, bdim, limit, warps, tile, degree,
+               interleave_bonds, native_launch=False, accumulate_angular=False, pack_channel_tail=False,
+               directed=False, receiver_compact=False, channel_major=False, fused_receiver=False):
     width = paths * channels
     p = dict(path_specs=specs, xdim=xdim, odim=odim, c=channels, p=paths, bdim=bdim,
+             fused_receiver=fused_receiver,
              ooffset=dict(offsets), counts=dict(counts), inference_degree_layout=True,
              csr_accumulator_limit=limit, csr_neighbor_warps=warps, csr_slice_search=True)
     projection = dict(static_rows=rows, hdim=hdim, bdim=bdim)
@@ -158,6 +193,10 @@ def _extension(specs, xdim, odim, channels, paths, offsets, counts, rows, hdim, 
     if projected != paths:
         raise RuntimeError("Unexpected receiver radial gate template")
     visits = source.count("const float mask=masked?MASK[e]:1.0f;")
+    if channel_major:
+        if warps != 1 or channels != 128 or directed or native_launch or receiver_compact:
+            raise ValueError("Channel-major schedule requires an untiled, paired 128-channel training graph")
+        source = _channel_major(source, visits*(channels//32))
     source = _substitute(source, "const float mask=masked?MASK[e]:1.0f;",
         f"const int32_t bank=J[e];if(bank<0)continue;const int64_t row=int64_t(bank)*{(degree+1)*width};const float r=R[e];const float mask=1.0f;", visits)
     source = _substitute(source, "void csr_forward(torch::Tensor x,torch::Tensor sh,torch::Tensor w,torch::Tensor g,",
@@ -272,7 +311,8 @@ uintptr_t forward_kernel() { return kernel_handle(reinterpret_cast<const void*>(
 uintptr_t adjoint_kernel() { return kernel_handle(reinterpret_cast<const void*>(polynomial_adjoint_kernel<true,true>)); }
 """
         functions += ["forward_kernel", "adjoint_kernel", "forward_grid_stride"]
-    name = f"ictc_paired_polynomial_{xdim}_{odim}_{paths}_{limit}_{warps}_{tile}_d{degree}"
+    layout = "tile_" if channel_major else ""
+    name = f"ictc_paired_polynomial_{layout}{xdim}_{odim}_{paths}_{limit}_{warps}_{tile}_d{degree}"
     if directed:
         name += "_directed"
     if interleave_bonds:
@@ -285,6 +325,25 @@ uintptr_t adjoint_kernel() { return kernel_handle(reinterpret_cast<const void*>(
         name += "_pack_adjoint_tail"
     if receiver_compact:
         name += "_receivers_v1"
+    return name, decl, source, backward, binding, functions
+
+
+@lru_cache(maxsize=None)
+def _extension(specs, xdim, odim, channels, paths, offsets, counts, rows, hdim, bdim, limit, warps, tile, degree,
+               interleave_bonds, native_launch=False, accumulate_angular=False, pack_channel_tail=False,
+               directed=False, receiver_compact=False, channel_major=False, adjacent=False, fused_receiver=False):
+    from torch.utils.cpp_extension import load_inline
+
+    name, decl, source, backward, binding, functions = _sources(
+        specs, xdim, odim, channels, paths, offsets, counts, rows, hdim, bdim, limit, warps, tile, degree,
+        interleave_bonds, native_launch, accumulate_angular, pack_channel_tail, directed, receiver_compact,
+        channel_major, fused_receiver=fused_receiver)
+    if fused_receiver:
+        source = _substitute(source, "__global__ void csr_kernel", "__global__ void __launch_bounds__(128,5) csr_kernel")
+        name += "_fma"
+    if adjacent:
+        source, backward = _adjacent(source + backward, channels * paths), ""
+        name += "_adjv1"
     return load_inline(name=name, cpp_sources=decl, cuda_sources=source + backward + binding,
                        functions=functions,
                        extra_cflags=["-O3"], extra_cuda_cflags=["-O3"])
@@ -297,11 +356,16 @@ def prepare(spec, warps, tile, degree, *, interleave_bonds=False, native_launch=
         raise ValueError("Packed channel tails use the direct CUDA launch path")
     if receiver_compact and native_launch:
         raise ValueError("Compact receivers use dynamic CUDA launches")
+    channel_major = (spec.get("accelerated_training", False) and p["c"] == 128 and warps == 1
+                     and not (directed or native_launch or receiver_compact))
     extension = _extension(p["path_specs"], p["xdim"], p["odim"], p["c"], p["p"],
                       tuple(p["ooffset"].items()), tuple(p["counts"].items()), projection["static_rows"],
                       projection["hdim"], projection["bdim"], p["csr_accumulator_limit"], warps, tile, degree,
                       interleave_bonds, native_launch, accumulate_angular, pack_channel_tail, directed,
-                      receiver_compact)
+                      receiver_compact, channel_major, adjacent=spec.get("adjacent", False),
+                      fused_receiver=(spec.get("fast_frame", False) and p["c"] == 64 and degree in (3,5) and
+                      p["xdim"] == 256 and p["odim"] == 2560 and p["p"] == 10 and warps == 1 and
+                      not (directed or native_launch or receiver_compact)))
     extension._ictc_polynomial_options = dict(warps=warps, tile=tile, degree=degree,
         interleave_bonds=interleave_bonds, native_launch=native_launch,
         accumulate_angular=accumulate_angular, pack_channel_tail=pack_channel_tail,

@@ -47,6 +47,10 @@ class _LayerTransport:
 
 
 class _LayerPage:
+    @property
+    def capacity_physical_terms(self):
+        return self.phase == "energy"
+
     def __init__(self, owner):
         self.owner = weakref.proxy(owner)
         self.page = self.ids = self.phase = self.target = self.seed = self.field = None
@@ -90,7 +94,7 @@ class LayerCapacity(DomainCapacity):
 
     def __init__(self, backend, graph, positions, source, receiver, lattice, *, owned,
                  callback, tile_atoms, max_tile_atoms, distributed=True, state_storage=None,
-                 boundary_nodes=None):
+                 boundary_nodes=None, page_budget=None):
         if backend.kind != "ordinary" or backend.depth < 3:
             raise ValueError("LayerCapacity requires an ordinary model with at least three interactions")
         if not 0 <= owned <= graph.num_atoms:
@@ -109,6 +113,9 @@ class LayerCapacity(DomainCapacity):
         from .inference_policy import checkpoint_storage
 
         self.state_storage = checkpoint_storage("prefix", state_storage)
+        if page_budget is not None and (distributed or self.state_storage != "host"):
+            raise ValueError("Native prefix page budgets require single-rank host state")
+        self._local_host_fields = page_budget is not None
         if self.state_storage not in ("device", "host"):
             raise ValueError("HPX_CAPACITY_STATE_STORAGE must be device or host")
         self.boundary_exchange = None
@@ -149,6 +156,10 @@ class LayerCapacity(DomainCapacity):
         while cores:
             pages, oversized = build_tiles(source, receiver, lattice, cores, graph.num_atoms, 1, max_tile_atoms,
                                             device=self.device)
+            if page_budget is not None:
+                oversized = set(oversized)
+                oversized.update(i for i, page in enumerate(pages)
+                                 if i not in oversized and not page_budget.fits(page))
             if not oversized:
                 self.pages = tuple(_Tile(*page) for page in pages)
                 self._isolated_page = any(not page.source.numel() for page in self.pages)
@@ -228,6 +239,9 @@ class LayerCapacity(DomainCapacity):
         self._last_fallback = None
         nodes = self.graph.num_atoms
         storage = self.device if self.state_storage == "device" else torch.device("cpu")
+        # The native single-rank callback is identity. Keep the whole prefix
+        # and its cotangent on the host, uploading just the requested rows.
+        host_exchange = self.boundary_exchange is not None or self._local_host_fields
         force = torch.zeros(nodes, 3, device=self.device, dtype=torch.float64)
         atomic = torch.zeros(nodes, device=self.device, dtype=torch.float64)
         virial = torch.zeros(1, 3, 3, device=self.device, dtype=torch.float64) if stress else None
@@ -246,7 +260,7 @@ class LayerCapacity(DomainCapacity):
                     else:
                         raise RuntimeError("The owner prefix did not reach its projection boundary")
                     del local
-                exchange_field = field if self.boundary_exchange is not None else field.to(self.device)
+                exchange_field = field if host_exchange else field.to(self.device)
                 imported = self.transport(exchange_field, False)
                 self.projected.append(imported.to(storage))
                 self.stage.field = None
@@ -267,7 +281,7 @@ class LayerCapacity(DomainCapacity):
             for index in reversed(range(len(self.widths))):
                 # This boundary's primal is dead after later prefix VJPs.
                 self.projected[index] = None
-                exchange_gradient = (self.cotangents[index] if self.boundary_exchange is not None else
+                exchange_gradient = (self.cotangents[index] if host_exchange else
                                      self.cotangents[index].to(self.device))
                 self.cotangents[index] = None
                 returned = self.transport(exchange_gradient, True)

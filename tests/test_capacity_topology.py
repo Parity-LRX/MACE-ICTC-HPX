@@ -7,6 +7,34 @@ from mace_ictc.hp.capacity import _receptive_field
 from mace_ictc.hp.periodic_graph import PeriodicGraph
 
 
+def test_large_host_pack_releases_shared_offsets_before_dense_pages():
+    import weakref
+    from types import SimpleNamespace
+    from mace_ictc.models.capacity_topology import _host_tiles_from_bonds
+
+    # Stand in for a billion-byte offset stream without allocating it.
+    source = np.array([0, 1, 2, 0], dtype=np.int64)
+    receiver = torch.tensor([1, 2, 0, 2])
+    lattice = torch.arange(12, dtype=torch.int32).reshape(4, 3)
+    shared = np.array([0, 1, 0, 1], dtype=np.int32)
+    original = weakref.ref(shared)
+    parts = [[(0, shared[:1]), (2, shared[1:2])], [(0, shared[2:])], []]
+    del shared
+
+    def read_source():
+        assert original() is None
+        return source
+
+    tiles = _host_tiles_from_bonds(
+        SimpleNamespace(numel=lambda: 1 << 28, numpy=read_source),
+        receiver, lattice, 3, [(torch.arange(3), 1, ())]*3, parts)
+    for tile, rows in zip(tiles, ([0, 3], [0, 1], []), strict=True):
+        torch.testing.assert_close(tile[2].long(), torch.from_numpy(source)[rows])
+        torch.testing.assert_close(tile[3].long(), receiver[rows])
+        torch.testing.assert_close(tile[4], lattice[rows])
+    assert parts == [[], [], []]
+
+
 @pytest.mark.parametrize("depth,owners", [(1, 5), (2, 5), (4, 5), (2, 1)])
 def test_cuda_topology_matches_all_cpu_half_bonds(depth, owners):
     if not torch.cuda.is_available():

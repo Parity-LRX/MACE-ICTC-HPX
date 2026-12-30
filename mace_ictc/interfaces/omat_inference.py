@@ -16,6 +16,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .._defaults import DEFAULT_RADIAL_LOWER_A
+from .frozen_policy import constructor, fingerprint, getenv, omat_window_diagnostics, plan_call
 
 class FrozenOMat(nn.Module):
     """Converted ICTC core and the unmodified OMat auxiliary modules.
@@ -166,14 +167,22 @@ def _message_spec(layer, page_edges):
 class OMatInference:
     """Graph-specific dynamic inference plan returned by prepare_omat_inference."""
 
+    # Plans assembled by low-level replay clients start on the ordinary route.
+    frozen_local = False
+    geometry = None
+    direction_harmonics = None
+
+    @constructor("omat")
     def __init__(self, model, graph, *, mode="auto", radial_cache_bytes=None,
-                 lower=DEFAULT_RADIAL_LOWER_A, intervals=None, degree=7, page_edges=None, node_page=8192,
+                 lower=DEFAULT_RADIAL_LOWER_A, intervals=None, degree=7, page_edges=None, node_page=None,
                  bounded_workspace=True, moment_edge_schedule="indexed", _reuse=None):
         from ..hp.periodic_graph import PeriodicGraph
         from ..models.fp32_policy import strict_fp32
         from ..models.packed_species import PackedSpeciesRows
         from ..models.periodic.pair_radial import fit, plan_pair_storage
 
+        if torch.is_autocast_enabled("cuda"):
+            raise ValueError("FP32 inference requires CUDA autocast disabled")
         strict_fp32()
         if not isinstance(model, FrozenOMat) or not isinstance(graph, PeriodicGraph):
             raise TypeError("Expected a frozen OMat model and a PeriodicGraph")
@@ -209,9 +218,22 @@ class OMatInference:
                 page_edges = 65536
         if not isfinite(lower) or not 0 < lower < model.core.max_radius:
             raise ValueError("lower must be positive and below the model cutoff")
+        self._requested_node_page = node_page
+        if node_page is None:
+            local_page = (getattr(graph, "_frozen_local", True)
+                and getattr(graph, "_capacity_layer_atoms", None) is None
+                and getattr(graph, "_owned_nodes", graph.num_atoms) == graph.num_atoms)
+            node_page = int(getenv("HPX_OMAT_NODE_PAGE", "8192")) if local_page else 8192
         if any(type(size) is not int or size < 1 for size in (page_edges, node_page)):
             raise ValueError("page_edges and node_page must be positive integers")
         self.model, self.graph = model, graph
+        self.geometry = None
+        self.direction_harmonics = None
+        self.frozen_local = (
+            getattr(graph, "_frozen_local", True) is True
+            and getattr(graph, "_capacity_layer_atoms", None) is None
+            and getattr(graph, "_owned_nodes", graph.num_atoms) == graph.num_atoms
+        )
         self.options = dict(mode=mode, radial_cache_bytes=radial_cache_bytes, lower=lower,
                             intervals=intervals, degree=degree, page_edges=page_edges, node_page=node_page,
                             bounded_workspace=bounded_workspace, moment_edge_schedule=moment_edge_schedule)
@@ -247,8 +269,18 @@ class OMatInference:
                 spec["cache_gates"] = False
             self.specs[1]["degree_workspace"] = True
         self.bank, self.table_plan, self.live_plan = None, None, None
+        self.unpaged_first_windows = self.unpaged_first_bonds = None
         selected = self.selection["selected"]
-        self._radial_signature = (tuple(graph._species), selected, float(lower), intervals, degree)
+
+        # Packed message banks depend on their executor and receiver layout.
+        # A bank whose second field was consumed by a full-graph executor must
+        # not be reused as a different page/exchange executor's source table.
+        self._radial_signature = (
+            tuple(graph._species), selected, float(lower), intervals, degree,
+            self.frozen_local, getattr(graph, "_capacity_layer_atoms", None) is not None,
+            self.frozen_local and getenv("HPX_OMAT_FUSED_MESSAGE", "0") == "1",
+            fingerprint() if self.frozen_local else (),
+        )
         reusable = (_reuse is not None and _reuse.model is model and
                     _reuse._radial_signature == self._radial_signature)
         self.selection["reused_coefficients"] = bool(reusable and _reuse.bank is not None)
@@ -274,25 +306,70 @@ class OMatInference:
             from .omat_table import HiddenTablePlan
 
             self.live_plan = HiddenTablePlan(self, self.bank, node_page)
-        elif bounded_workspace:
+        elif bounded_workspace or getattr(graph, "_capacity_layer_atoms", None) is not None:
             from .omat_table import LivePlan
 
             self.live_plan = LivePlan(self, node_page)
+        else:
+            from .omat_first_bonds import prepare
+            from .omat_table import _live_first_windows
+
+            self.unpaged_first_bonds = prepare(self)
+            if self.unpaged_first_bonds is None:
+                self.unpaged_first_windows = _live_first_windows(self, node_page)
+        if self.frozen_local and getenv("HPX_OMAT_FROZEN_ENDPOINTS", "0") == "1":
+            from .omat_frozen_endpoints import FrozenEndpoints
+
+            self.frozen_endpoints = FrozenEndpoints(self)
+            if self.table_plan is not None:
+                self.table_plan.frozen_endpoints = self.frozen_endpoints
+        if self.frozen_local and getenv("HPX_OMAT_GEOMETRY", "0") == "1":
+            from .omat_geometry import FrozenGeometry
+
+            self.geometry = FrozenGeometry.make(graph)
+        if self.frozen_local and getenv("HPX_OMAT_VECTOR_HARMONICS", "0") == "1":
+            from .omat_angular import harmonics
+
+            self.direction_harmonics = harmonics
 
     def with_graph(self, graph):
         """Rebuild topology plans; reuse immutable coefficients for the same elements."""
-        return type(self)(self.model, graph, **self.options, _reuse=self)
+        options = dict(self.options, node_page=getattr(self, "_requested_node_page", self.options["node_page"]))
+        return type(self)(self.model, graph, **options, _reuse=self)
+
+    def _demote_frozen_graph(self):
+        """Retire full-local packing before accepting a different call scope."""
+        graph = copy.copy(self.graph)
+        graph._frozen_local = False
+        model = self.model
+        options = dict(self.options, node_page=getattr(self, "_requested_node_page", self.options["node_page"]))
+        # The packed executor has consumed bank.second. Refit from the model,
+        # after retiring its tensors, rather than sharing it with the old path.
+        self.table_plan = self.bank = self.live_plan = None
+        self.__dict__.pop("frozen_endpoints", None)
+        self.__init__(model, graph, _demote_settings=getattr(self, "_frozen_settings", None), **options)
 
     def diagnostics(self):
+        plan = self.table_plan if self.table_plan is not None else self.live_plan
+        first, installed = omat_window_diagnostics(self)
+        window = None if first is None else dict(rows=first.size.rows, senders=first.size.senders,
+            workspace_bytes=first.size.workspace_bytes, budget_bytes=first.size.budget_bytes,
+            active_elements=first.species)
+        bonds = (getattr(plan, "first_bonds", None) if plan is not None else
+                 getattr(self, "unpaged_first_bonds", None))
+        route = ("bond_pages" if bonds is not None else "window" if first is not None else
+                 "moments" if self.table_plan is not None else "legacy")
         return dict(self.selection, all_element_banks_retained=True,
                     elements_in_checkpoint=self.model.atomic_numbers.numel(),
                     active_elements=len(self.graph._species), dynamic_execution=True,
                     energy_accumulation="float64 including ZBL", force_assembly="float64",
-                    feature_precision="native float32", first_message="moments" if self.table_plan is not None else "direct",
+                    feature_precision="native float32", first_moment_window=window,
+                    first_message=route, first_bond_page=None if bonds is None else vars(bonds.page).copy(),
                     bounded_workspace=self.options["bounded_workspace"],
                     moment_edge_schedule=self.options["moment_edge_schedule"],
                     message_page_edges=self.options["page_edges"], node_page=self.options["node_page"],
-                    coefficient_bytes=0 if self.bank is None else self.bank.layout["coefficient_bytes"])
+                    coefficient_bytes=0 if self.bank is None else self.bank.layout["coefficient_bytes"],
+                    **installed)
 
     def _live(self, vectors, radius, harmonics, feature_exchange=None):
         from ..models.periodic.materialized import message
@@ -317,7 +394,12 @@ class OMatInference:
                 hidden = radial
                 for module in layer.fc[:-1]:
                     hidden = module(hidden)
+                if layer is core.interactions[0] and self.unpaged_first_windows is not None:
+                    return self.unpaged_first_windows(harmonics, hidden.contiguous(), None, None,
+                                                       active=graph.num_atoms)
                 packed = linear_up_packed(features, layer.linear_up)
+                if layer is core.interactions[0] and self.unpaged_first_bonds is not None:
+                    return self.unpaged_first_bonds(packed, harmonics, hidden)
                 return message(packed, harmonics, hidden, graph, spec)
             return evaluate
 
@@ -333,6 +415,7 @@ class OMatInference:
                     _periodic_messages=messages, _periodic_species_rows=self.rows,
                     pre_product_state_callback=normalize, _fp64_energy=True).reshape(-1)
 
+    @plan_call
     def __call__(self, positions, cell, *, owned_mask=None, stress=False, feature_exchange=None):
         """Return device tensors energy[B], interaction_energy[B], forces[N,3].
 
@@ -359,14 +442,50 @@ class OMatInference:
             raise ValueError("owned_mask must be a fixed boolean [N] tensor on the graph device")
         if model.training or any(p.requires_grad for p in model.parameters()):
             raise ValueError("Freeze the OMat model before force inference")
+        owned = getattr(graph, "_owned_nodes", graph.num_atoms)
+        if (feature_exchange is not None and getattr(graph, "_capacity_layer_atoms", None) is None
+                and getattr(feature_exchange, "owned_nodes", owned) != owned):
+            raise ValueError("Changed exchange ownership requires a graph prepared with matching owned nodes")
         strict_fp32()
+        if self.frozen_local and (stress or owned_mask is not None or feature_exchange is not None):
+            plan = self.table_plan
+            accelerated = (
+                hasattr(self, "frozen_endpoints")
+                or self.geometry is not None
+                or self.direction_harmonics is not None
+                or any(hasattr(stage, "frozen_vjp") for stage in getattr(self.live_plan, "stages", ()))
+                or (plan is not None and (
+                    hasattr(plan.parts[0][0], "forward_joint")
+                    or any(hasattr(stage, "frozen_vjp") for stage in plan.stages)
+                ))
+            )
+            if accelerated:
+                # Low-level callers may request stress or add ownership after
+                # preparation. Retain the original schedule after demotion.
+                del plan
+                self._demote_frozen_graph()
+                # Enter the replacement plan's captured settings as well as
+                # its original bounded operators for this very call.
+                return self(positions, cell, owned_mask=owned_mask, stress=stress,
+                            feature_exchange=feature_exchange)
         with torch.enable_grad():
-            geometry = graph._vectors(positions, cell)
+            geometry_executor = self.geometry
+            if geometry_executor is not None and not geometry_executor.supports(
+                    positions, cell, stress=stress, owned_mask=owned_mask,
+                    feature_exchange=feature_exchange):
+                geometry_executor = None
+            geometry = (graph._vectors(positions, cell) if geometry_executor is None
+                        else geometry_executor.vectors(positions, cell))
             vectors = geometry.float().detach().requires_grad_()
             radius = vectors.norm(dim=-1, keepdim=True)
             direction = vectors / radius.clamp_min(1e-8)
-            harmonics = angular._Harmonics.apply(direction, angular._plan(direction, model.core.ictd_fix_edge_lmax))
             use_table = self.table_plan is not None and not bool((radius.detach() < self.bank.lower).any())
+            if (use_table and self.direction_harmonics is not None and not stress
+                    and owned_mask is None and feature_exchange is None):
+                harmonics = self.direction_harmonics(direction, model.core.ictd_fix_edge_lmax)
+            else:
+                harmonics = angular._Harmonics.apply(
+                    direction, angular._plan(direction, model.core.ictd_fix_edge_lmax))
             if not use_table:
                 retire = getattr(feature_exchange, "capacity_live_fallback", None)
                 if retire is not None:
@@ -381,18 +500,26 @@ class OMatInference:
                 atomic = vectors.new_zeros(graph.num_atoms,dtype=torch.float64)
                 selected = atomic
             else:
-                atomic = atomic + model.interaction_scale.double() * _repulsion(model, radius, graph)
+                repulsion = (self.frozen_endpoints.repulsion(radius) if hasattr(self, "frozen_endpoints")
+                             else _repulsion(model, radius, graph))
+                atomic = atomic + model.interaction_scale.double() * repulsion
                 selected = atomic if owned_mask is None else atomic * owned_mask.to(atomic)
                 gradient, = torch.autograd.grad(selected.sum(), vectors)
-        forces = torch.zeros_like(positions, dtype=torch.float64)
-        forces.index_add_(0, graph._source, gradient.double())
-        forces.index_add_(0, graph._receiver, -gradient.double())
+        if geometry_executor is None:
+            forces = torch.zeros_like(positions, dtype=torch.float64)
+            forces.index_add_(0, graph._source, gradient.double())
+            forces.index_add_(0, graph._receiver, -gradient.double())
+        else:
+            forces = geometry_executor.forces(gradient)
         offset = self.energy_offsets
         total = atomic.detach() + offset
         if owned_mask is not None:
             total = total * owned_mask.to(total)
-        energy = atomic.new_zeros(cell.size(0)).index_add_(0, graph._batch, total)
-        interaction = atomic.new_zeros(cell.size(0)).index_add_(0, graph._batch, selected.detach())
+        if geometry_executor is None:
+            energy = atomic.new_zeros(cell.size(0)).index_add_(0, graph._batch, total)
+            interaction = atomic.new_zeros(cell.size(0)).index_add_(0, graph._batch, selected.detach())
+        else:
+            energy, interaction = geometry_executor.totals(total, selected.detach())
         result = dict(energy=energy, interaction_energy=interaction, forces=forces.float(),
                       atomic_energy=atomic.detach() + offset)
         if stress:

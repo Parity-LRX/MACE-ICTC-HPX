@@ -1,4 +1,4 @@
-# License scope — MACE-ICTC-HP 0.1.0
+# License scope: MACE-ICTC-HPX 0.2.0
 
 This release offers the newly added, project-owned HP implementations under
 the unmodified PolyForm Noncommercial License 1.0.0 in [LICENSE](LICENSE).

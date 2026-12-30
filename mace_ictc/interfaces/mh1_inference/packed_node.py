@@ -187,7 +187,8 @@ def _gate_layout(original):
     if hasattr(original, "_gated_info"):
         if original._layout_is_ir_mul:
             raise ValueError("Packed gate requires multiplicity-major angular blocks")
-        if original._act_scalar not in (None, F.silu) or original._act_gate not in (None, torch.sigmoid):
+        if (original._act_scalar not in (None, F.silu)
+                or original._act_gate not in (None, torch.sigmoid, F.sigmoid)):
             raise ValueError("Unsupported checkpoint gate activation")
         scalar = (original._s_start, original._s_len, original._scalar_cst, original._act_scalar is not None)
         parts = [(offset, original._g_start + gate, count, magnetic)

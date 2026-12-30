@@ -101,7 +101,7 @@ class _FirstMessage(torch.autograd.Function):
 
 
 def first_message(graph,harmonics,specs,odd,weights,coordinate,interval,bank,page,*,owned_nodes=None,
-                  indexed_edges=True, receiver_prefix=False, cached=None):
+                  indexed_edges=True, receiver_prefix=False, cached=None, windows=None):
     """Replay an optional same-evaluation FP32 primal with its exact transpose.
 
     The caller owns the bounded checkpoint and must provide rows from the
@@ -115,5 +115,10 @@ def first_message(graph,harmonics,specs,odd,weights,coordinate,interval,bank,pag
                 or cached.device != harmonics.device or cached.dtype != harmonics.dtype
                 or cached.requires_grad or not cached.is_contiguous()):
             raise ValueError("Expected an independent, detached first-message checkpoint with matching rows and precision")
+    if windows is not None:
+        active = graph.num_atoms if owned_nodes is None else owned_nodes
+        selected = windows.for_prefix(active)
+        if selected is not None:
+            return selected(harmonics, coordinate, interval, bank, active=active, cached=cached)
     return _FirstMessage.apply(coordinate,interval,harmonics,graph,bank,specs,odd,weights,page,owned_nodes,
                                indexed_edges,receiver_prefix,cached)

@@ -222,14 +222,21 @@ The zero E0 values demonstrate syntax. Replace them with a baseline consistent w
 |---|---|
 | `--dtype float32` | Explicit FP32 features; CLI default dtype differs from this recipe |
 | `--periodic-bonds` | Periodic half-bond training and FP64 energy reduction |
+| `--periodic-training-execution auto/legacy` | Default auto selects compatible training fusions, segmented species reductions and bounded packing; legacy restores the preceding implementation |
 | `--periodic-first-message direct/moments` | First-layer schedule, default direct |
 | `--periodic-species-linear batched/grouped` | Element-conditioned linear maps, default batched |
 | `--periodic-training-workspace default/bounded` | Cotangent workspaces |
+| `--periodic-training-degree 3/5` | Radial polynomial degree; quintic by default. An explicit cubic selection uses 1536 intervals when the trainer receives no interval count |
+| `--periodic-training-intervals` | Radial interval count; 128 for the default quintic schedule |
 | `--gradient-accumulation-steps` | Microbatch accumulation, not a larger resident batch |
 | `--checkpoint-interval-steps` | Recovery checkpoints with training state |
 | `--checkpoint-state-source auto/raw/ema/swa` | Metadata selecting deployment weights |
 
 Periodic training requires unpadded reciprocal edge tables. Do not simultaneously pad samples to fixed node/edge lengths.
+
+The corresponding Python override is `prepare_periodic(model, training=True, training_execution='legacy')`. Scheduling changes preserve canonical learned parameters, the complete element bank, energy baselines and the loss. Species packing retains its padding bound and uses the grouped path for imbalanced labels. This training option does not control inference or capacity paging.
+
+Compatible ordinary training calls filter inactive candidate edges and spatially order nodes for the current frame, then restore forces and atomic energies to the input order. Filtering and ordering are rebuilt for each frame without modifying reusable `PeriodicGraph` objects. Stress, atom masks and position-input gradients retain the preceding path. `ForceTrainer` still defaults to quintic interpolation. For cubic interpolation through the lower-level Python API, pass `prepare_periodic(model, training=True, degree=3, intervals=1536)` explicitly; that function does not inherit the trainer's interval default.
 
 ## 9. Ordinary checkpoint fine-tuning and recovery
 

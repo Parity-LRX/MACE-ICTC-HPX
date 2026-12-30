@@ -2,6 +2,7 @@
 """Combine the direct and force-loss second-message parameter pullbacks."""
 
 from functools import lru_cache
+import re
 
 import torch
 
@@ -10,7 +11,8 @@ from ..generated_cartesian_message import _literal, _sum
 from . import live_message
 from .adjoint import _columns
 from .mixed import _output_index
-from .polynomial import _polynomial_helpers
+from .polynomial import _channel_major, _polynomial_helpers
+from .csr import _substitute
 
 
 def _path_groups(specs, limit):
@@ -40,7 +42,7 @@ def _path_groups(specs, limit):
 
 
 def _receiver_source(specs, xdim, odim, channels, width, rows, hdim, bdim, offsets, counts, degree, limit,
-                     *, channel_tile=False, primal=False, directed=False):
+                     *, channel_tile=False, primal=False, directed=False, fused_receiver=False):
     columns = _columns(rows, bdim)
     groups = _path_groups(specs, limit)
     tiles = 1 if channel_tile else (channels + 31) // 32
@@ -103,6 +105,10 @@ def _receiver_source(specs, xdim, odim, channels, width, rows, hdim, bdim, offse
                     for i in range(ni):
                         lines.append(f"const float p{i}=g*x{i},t{i}=fmaf(g,tx{i},tg*x{i});")
                 for k in range(m):
+                    if fused_receiver:
+                        from ..generated_csr_forward import _accumulate
+                        lines.append(_accumulate(columns,ni,bb,stride,m,k,f"a{path}_{k}",tangent=True))
+                        continue
                     values, tangent = [], []
                     for i in range(ni):
                         terms = columns[bb + i*stride + k]
@@ -134,7 +140,7 @@ def _receiver_source(specs, xdim, odim, channels, width, rows, hdim, bdim, offse
 
 @lru_cache(maxsize=None)
 def _extension(specs, xdim, odim, c, paths, offsets, counts, rows, hdim, bdim, degree_layout, tiled,
-               cotangent_tile, degree, tangent_limit, directed):
+               cotangent_tile, degree, tangent_limit, directed, accelerated=False, adjacent=False, fast_frame=False):
     from torch.utils.cpp_extension import load_inline
 
     width = c * paths
@@ -143,9 +149,21 @@ def _extension(specs, xdim, odim, c, paths, offsets, counts, rows, hdim, bdim, d
                                                cotangent_tile=cotangent_tile, degree=degree, directed=directed)
     groups = len({(path[2], path[1]) for path in specs}) if tiled else 1
     parameter_tasks = 1 if cotangent_tile else ((c + 31) // 32) * groups
+    fused = fast_frame and accelerated and degree_layout and not (tiled or cotangent_tile or directed) and (
+        c == 64 and degree in (3,5) and xdim == 256 and odim == 2560 and paths == 10)
     receiver, tasks, grid_groups = _receiver_source(specs, xdim, odim, c, width, rows, hdim, bdim,
                                        dict(offsets), dict(counts), degree, tangent_limit,
-                                       channel_tile=cotangent_tile, directed=directed)
+                                       channel_tile=cotangent_tile, directed=directed, fused_receiver=fused)
+    specialized = accelerated and degree_layout and not (tiled or cotangent_tile) and c in (64, 128)
+    scalar_input = specialized and (directed or c == 64) and xdim == c and paths <= 4 and hdim <= 16
+    if specialized and c == 128:
+        receiver = _channel_major(receiver, tasks)
+    if specialized and not scalar_input:
+        # Keep the two edge warps of a CTA in one channel slab. Rewrite only
+        # the mixed kernel, before appending the independent CSR traversal.
+        source = _substitute(source, f"task>=E*{parameter_tasks}", "task>=E")
+        source = _substitute(source, f"e=task/{parameter_tasks};", "e=task;")
+        source = _substitute(source, f"channel=(task%{parameter_tasks})*32", "channel=blockIdx.y*32")
     header = """#include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -154,6 +172,19 @@ def _extension(specs, xdim, odim, c, paths, offsets, counts, rows, hdim, bdim, d
 """
     source = (header + _polynomial_helpers(degree, width) + live_message.coefficient_adjoint_source(width, degree)
               + source + "\n" + receiver)
+    if specialized:
+        source = re.sub(r'const (float|int64_t|int32_t)\* ([A-Z]+)',r'const \1* __restrict__ \2',source)
+        source = source.replace('if(value==0.0f&&slope==0.0f)return;', '')
+        source = source.replace("__global__ void mixed(", "template<bool Full> __global__ void __launch_bounds__(128,3) mixed(")
+        source = source.replace("__global__ void tangent_message(", "template<bool Full> __global__ void tangent_message(")
+        source = (source.replace('TG?gate_value(', '(!Full&&TG)?gate_value(')
+                  .replace('has_tg?gate_value(', '(!Full&&has_tg)?gate_value(')
+                  .replace('has_tr?TR[','(Full||has_tr)?TR[').replace('TR?TR[','(Full||TR)?TR[')
+                  .replace('W?W[','(Full||W)?W[').replace('W?-W[','(Full||W)?-W['))
+        if scalar_input:
+            source = source.replace("__launch_bounds__(128,3) mixed", "__launch_bounds__(128,8) mixed")
+            source = source.replace("void tangent_message(", "void __launch_bounds__(128,8) tangent_message(")
+            source = re.sub(r'\bTX\[[^\]]+\]',r'((Full||!TX)?0.0f:\g<0>)',source)
     functions = ["tangent", "parameters"]
     extra_declaration = ""
     if cotangent_tile:
@@ -207,6 +238,21 @@ void parameters(torch::Tensor x,torch::Tensor h,torch::Tensor tx,torch::Tensor t
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }}
 """
+    if specialized:
+        if scalar_input:
+            source = source.replace("tx.data_ptr<float>()", "(tx.numel()?tx.data_ptr<float>():nullptr)")
+        else:
+            source = _substitute(source, f"mixed<<<(e*{parameter_tasks}+3)/4,128,",
+                f"mixed<<<dim3((e+1)/2,{parameter_tasks}),64,")
+        for name, check in (("tangent_message", "tr.numel()&&!tt.numel()"),
+                            ("mixed", "tr.numel()&&!tt.numel()&&w.numel()")):
+            begin = source.index(name+"<<<")
+            if scalar_input:
+                check += "&&!tx.numel()"
+            end = source.index(";", begin)+1
+            launch = source[begin:end]
+            source = (source[:begin] + f"if ({check}) {{\n" + launch.replace("<<<","<true><<<")
+                      + "\n} else {\n" + launch.replace("<<<","<false><<<") + "\n}" + source[end:])
     declaration = ('#include <torch/extension.h>\nvoid tangent(' + ','.join(['torch::Tensor']*14) + f'{channel_decl});\n'
                    'void parameters(' + ','.join(['torch::Tensor']*15) + f',int64_t{channel_decl});'
                    + extra_declaration)
@@ -214,12 +260,40 @@ void parameters(torch::Tensor x,torch::Tensor h,torch::Tensor tx,torch::Tensor t
     tile_name = "_channel" if cotangent_tile else "_groups" if tiled else ""
     degree_name = "" if degree == 5 else f"_d{degree}"
     if directed:
-        degree_name += "_directed"
+        degree_name += "_directed_mh2" if accelerated else "_directed"
+    if adjacent:
+        from .polynomial import _adjacent
+        source = _adjacent(source, c * paths)
+        degree_name += "_adjv1"
     limit_name = "" if tangent_limit == 24 else f"_a{tangent_limit}"
-    return load_inline(name=f"ictc_joint_mixed_{layout}_{xdim}_{odim}_{paths}{tile_name}_w1{degree_name}{limit_name}_fg_bg",
-                       cpp_sources=declaration,
-                       cuda_sources=source, functions=functions,
-                       extra_cflags=["-O3"], extra_cuda_cflags=["-O3"])
+    if specialized:
+        limit_name += "_efslab1" if c == 128 else "_efscalar1" if scalar_input else "_efsplit1"
+    if fused:
+        limit_name += "_fma"
+    extension = load_inline(name=f"ictc_joint_mixed_{layout}_{xdim}_{odim}_{paths}{tile_name}_w1{degree_name}{limit_name}_fg_bg",
+                            cpp_sources=declaration,
+                            cuda_sources=source, functions=functions,
+                            extra_cflags=["-O3"], extra_cuda_cflags=["-O3"])
+    extension._ictc_empty_tx = scalar_input
+    return extension
+
+
+def _take_mixed(state):
+    """Consume at most one mixed pullback, keeping this task marked until it ends.
+
+    A trainable *linear* readout can yield a differentiable first cotangent
+    independent of the message. A direct loss may then visit the message
+    before its sibling mixed pullbacks. _will_engine_execute_node alone
+    cannot tell whether that visit has already happened.
+    """
+    task = torch._C._current_graph_task_id()
+    if task not in state:
+        if torch.is_grad_enabled():
+            return None
+        torch.autograd.Variable._execution_engine.queue_callback(lambda: state.pop(task, None))
+    pending = state.get(task)
+    state[task] = None
+    return pending
 
 
 class _GeometryAdjoint(torch.autograd.Function):
@@ -234,7 +308,15 @@ class _GeometryAdjoint(torch.autograd.Function):
             v = transpose(grad, weights, spec["plan"])
         else:
             v = grad
+        order = spec.get("parameter_order")
+        if order is not None:
+            y, r, interval, src, dst = (z.index_select(0, order) for z in (y, r, interval, src, dst))
         dx, dy, dr, _ = live_message._first(x, y, r, interval, table, src, dst, v, spec, (*needed, False))
+        if order is not None:
+            if dy is not None:
+                dy = torch.empty_like(dy).index_copy_(0, order, dy)
+            if dr is not None:
+                dr = torch.empty_like(dr).index_copy_(0, order, dr)
         return dx, dy, dr
 
     @staticmethod
@@ -243,7 +325,8 @@ class _GeometryAdjoint(torch.autograd.Function):
         if torch.is_grad_enabled() or any(required_gradients((y, r), ctx.needs_input_grad[1:3])):
             raise RuntimeError("Joint message adjoints require parameter-only training backward")
         empty = table.new_empty(0)
-        tx = torch.zeros_like(x) if tx is None else tx.contiguous()
+        scalar_input = not weights and getattr(ctx.spec["joint_extension"], "_ictc_empty_tx", False)
+        tx = (empty if scalar_input else torch.zeros_like(x)) if tx is None else tx.contiguous()
         ty = torch.zeros_like(y) if ty is None else ty.contiguous()
         tr = empty if tr is None else tr.contiguous()
         spec = ctx.spec
@@ -263,11 +346,12 @@ class _GeometryAdjoint(torch.autograd.Function):
             task = torch._C._current_graph_task_id()
             try:
                 runs_message = torch._C._will_engine_execute_node(message_node)
-            except (RuntimeError, AssertionError):
+            except (RuntimeError, AttributeError, AssertionError):
                 runs_message = False
-            if runs_message:
-                # The cotangent of v propagates through the downstream layers
-                # and schedules Message.backward in this same graph task.
+            if runs_message and task not in state:
+                # One outstanding mixed VJP can be fused with the direct one.
+                # Additional or late VJPs contribute through the ordinary
+                # parameter pullback below instead of overwriting that slot.
                 state[task] = (tx, ty, tr, grad)
                 torch.autograd.Variable._execution_engine.queue_callback(lambda: state.pop(task, None))
                 return None, None, None, None, None, None, None, dv, None, None, None, None, None, *dw
@@ -282,6 +366,13 @@ class _GeometryAdjoint(torch.autograd.Function):
 
 
 def _parameters(x, y, r, interval, table, src, dst, v, direct, tx, ty, tr, spec):
+    order = spec.get("parameter_order")
+    if (order is None and table.numel()*table.element_size() >= (96<<20)
+            and spec['plan']['xdim']==512 and spec.get("omat_training")):
+        order=(interval//3072).argsort(stable=True)
+    if order is not None:
+        y, r, interval, src, dst, ty, tr = (z.index_select(0, order) if z.numel() else z
+                                          for z in (y, r, interval, src, dst, ty, tr))
     if not spec["live_gate_degree_layout"]:
         v = live_message._convert_layout(v, spec["plan"], to_degree=False)
         if direct.numel():
@@ -314,7 +405,7 @@ class Message(torch.autograd.Function):
             dx, dy, dr = _GeometryAdjoint.apply(x, y, r, interval, table, src, dst, grad, ptr, arcs, spec,
                                                 needed[:2], carry)
             dt = None
-        elif (tangents := ctx.joint_state.pop(torch._C._current_graph_task_id(), None)) is not None:
+        elif (tangents := _take_mixed(ctx.joint_state)) is not None:
             if torch.is_grad_enabled():
                 raise RuntimeError("Periodic message interpolation supports second derivatives")
             tx, ty, tr, v = tangents
@@ -332,4 +423,6 @@ def prepare(spec, *, tiled=False, cotangent_tile=False):
         tuple(p["ooffset"].items()), tuple(p["counts"].items()), projection["static_rows"],
         projection["hdim"], projection["bdim"], spec["live_gate_degree_layout"], tiled, cotangent_tile,
         spec.get("live_gate_degree", 5), spec.get("tangent_accumulator_limit", 48),
-        spec.get("directed_edges", False))
+        spec.get("directed_edges", False),
+        spec.get("mh1_training", False) if spec.get("directed_edges", False) else spec.get("accelerated_training", False),
+        adjacent=spec.get("adjacent", False), fast_frame=spec.get("fast_frame", False))
