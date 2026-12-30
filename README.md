@@ -41,82 +41,106 @@ checkpoints. The main entry point is `mace_ictc.hp`.
 ## Performance at a glance
 
 **HPX accelerates both force-loss training and energy-and-force inference.**
-Recorded results include **5.31× OMat-0 training throughput versus cuEq**,
-**5.87× C64 energy-and-force inference throughput versus cuEq**, **up to 92.9%
-lower process GPU memory** in the current ordinary-model inference comparisons,
-and **45.2 million-atom energy-and-force evaluations on one 40 GB GPU**
-for complete pretrained models using host-assisted paging.
+Among the current same-size cuEq comparisons below, measured throughput reaches
+**5.47× for training** and **8.41× for inference**.
+Peak allocated GPU memory falls by up to **90.0% for training**
+and **95.2% for inference** in these same-size comparisons.
+Host-assisted paging also enables confirmed **45.2 million-atom energy-and-force
+evaluations on one 40 GB GPU** for complete pretrained models.
 
-The tables summarize existing measurements of optimization milestones included
-in v0.2.0. Single-GPU results use an **NVIDIA A100-SXM4-40GB**. Neural operations
+The tables combine current main cuEq measurements, recorded XL comparisons,
+confirmed capacity endpoints and the manuscript distributed study. Single-GPU
+results use an **NVIDIA A100-SXM4-40GB**. Neural features
 are FP32 and energy accumulation, including atomic baselines and ZBL, is FP64.
 Execution is dynamic, without CUDA Graph, TF32 or BF16 compensation.
 Throughput is **atoms/s** for training and model evaluation, and
 **atom-steps/s** for complete LAMMPS timesteps. A throughput ratio is HPX divided
 by the baseline. Memory saved is `100 × (1 − HPX / baseline)`.
 
-### cuEq: current v0.2.0 ordinary-model measurements
+### cuEq: current main training and inference
 
-These results use the **current v0.2.0 runtime**, rather than the earlier
-manuscript-grid HPX snapshot. Each pair uses identical input graphs and model
-configurations on the same A100, with two fresh processes per backend in
-reversed order. The models use full Clebsch–Gordan couplings, two interactions,
-hidden and edge angular degrees `Lh=Le=3`, correlation order 3, four active
-elements, a 5 Å cutoff and 50 directed edges per atom.
+These comparisons use the [current main runtime](https://github.com/Parity-LRX/MACE-ICTC-HPX/commit/3513191041de1218a649805333851180f2ab0bd9),
+based on v0.2.0 with its latest default training and frozen-inference
+optimizations. Each row compares the same model, atom count, input graphs and
+element assignment on one A100. Both backends are
+measured in two trials, in reversed HPX/cuEq order within the same single-GPU
+allocation. Ordinary trials use fresh processes. Pretrained trials use one fresh
+process per model/backend/trial and share compiled kernels across configurations,
+with weights reloaded and the optimizer reset for each condition.
+Eight warmups precede a parameter/optimizer reset for
+training. Throughput uses the mean of all 40 subsequent calls or updates,
+including the first. Model preparation and compilation are outside timing.
 
-Inputs and graphs are GPU resident. After eight warmups, training resets model
-parameters and AdamW state. Rates pool all 40 timed updates or evaluations,
-including the first after reset. Training uses the default `ForceTrainer`
-path with MSE(E/N) + 10 MSE(F), AdamW learning rate `1e-3`, weight decay `0.01`,
-and foreach/fused disabled. Inference uses the default `prepare_inference`
-path. cuEq uses its fused CUDA operators and direct-edge force derivatives.
-Neither backend uses an outer `torch.compile` wrapper.
+Ordinary C64/C128 models have two interactions, hidden and edge angular degrees
+`Lh=Le=3`, full Clebsch–Gordan couplings, correlation order 3, four active
+elements, a 5 Å cutoff and 50 directed edges per atom. Their inputs and graphs are GPU
+resident. Training uses the current `ForceTrainer` defaults and inference uses
+the public `prepare_inference` defaults.
 
-| Model | Task | Atoms | HPX / cuEq atoms/s | Speedup | HPX / cuEq process peak (GiB) | Process memory saved | Allocated memory saved |
-|---|---|---:|---:|---:|---:|---:|---:|
-| C64, `Lh=Le=3` | Complete energy + force-loss training step | 16,384 | **158,598 / 36,649** | **4.33×** | **3.45 / 38.29** | **91.0%** | **90.0%** |
-| C64, `Lh=Le=3` | Energy + force inference | 32,768 | **660,467 / 112,515** | **5.87×** | **2.30 / 26.74** | **91.4%** | **93.2%** |
-| C128, `Lh=Le=3` | Energy + force inference | 16,384 | **294,927 / 60,506** | **4.87×** | **1.88 / 26.53** | **92.9%** | **94.8%** |
+OMat-0 uses the complete Medium checkpoint (9.06 million parameters), and MH-1
+uses the complete checkpoint (6.44 million parameters) with the `omat_pbe`
+head. All pretrained element and head banks are retained.
+Both pretrained models use a 6 Å cutoff.
+Inference uses three active elements (Li/P/S); training covers three and 89
+active elements, with every element bank retained in both cases.
+The two saved input graphs and element labels are identical across backends.
+Pretrained training includes input transfer, graph preparation, energy and
+force losses, parameter backward and AdamW. OMat-0 reuses preprocessed half-bond
+topology. Pretrained inference includes coordinate upload and energy/force
+download and alternates coordinates on a retained neighbor topology.
 
-Process memory is the **PID-specific NVML peak**, including preparation,
-warmup and timing. Allocated memory is the **PyTorch allocation peak** and is
-reported separately. Model preparation and compilation are outside timing.
+The cuEq baseline uses cuEquivariance 0.10.0, its official fused CUDA kernels,
+the checkpoint's actual coupling banks and direct-edge force derivatives.
+Neither backend uses an outer `torch.compile` wrapper. GPU memory columns
+distinguish **PID-specific NVML process peaks**, including preparation and
+warmup, from **PyTorch allocated peaks**.
 
-#### Pretrained-model training
+#### Complete energy + force-loss training steps
 
-These complete training steps retain the original pretrained parameters,
-element banks and heads. OMat-0 uses the Medium checkpoint; MH-1 selects
-`omat_pbe`. Timing includes input transfer, graph preparation, energy and force
-losses, parameter backward and AdamW. Means include all 20 measured updates
-after reset, including the first. The cuEq controls use the same saved inputs,
-batch sizes and warmup protocol from the earlier measurement campaign.
+| Model | Active elements | Atoms | HPX / cuEq atoms/s | Speedup | HPX / cuEq process peak (GiB) | Process memory saved | Allocated memory saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C64, `Lh=Le=3` | 4 | 16,384 | **158,598 / 36,649** | **4.33×** | **3.45 / 38.29** | **91.0%** | **90.0%** |
+| C128, `Lh=Le=3` | 4 | 8,192 | **63,216 / 19,946** | **3.17×** | **3.52 / 35.12** | **90.0%** | **89.5%** |
+| OMat-0 Medium | 3 | 16,384 | **190,852 / 34,881** | **5.47×** | **3.85 / 33.59** | **88.5%** | **88.5%** |
+| OMat-0 Medium | 89 | 16,384 | **141,680 / 34,773** | **4.07×** | **6.22 / 33.59** | **81.5%** | **82.5%** |
+| MH-1 | 3 | 8,788 | **51,672 / 12,232** | **4.22×** | **6.70 / 38.59** | **82.6%** | **82.9%** |
+| MH-1 | 89 | 8,788 | **33,491 / 12,202** | **2.74×** | **18.53 / 38.59** | **52.0%** | **58.4%** |
 
-| Model | Active elements | HPX / cuEq atoms per step | HPX / cuEq atoms/s | Throughput ratio | HPX / cuEq process peak (GiB) | Process memory saved |
-|---|---:|---:|---:|---:|---:|---:|
-| OMat-0 Medium | 8 | 16,384 / 16,384 | **182,874 / 34,437** | **5.31×** | **4.11 / 33.70** | **87.8%** |
-| OMat-0 Medium | 32 | 16,384 / 16,384 | **153,474 / 34,443** | **4.46×** | **5.12 / 33.71** | **84.8%** |
-| OMat-0 Medium | 89 | 16,384 / 16,384 | **141,400 / 34,534** | **4.09×** | **5.90 / 33.70** | **82.5%** |
-| MH-1 | 89 | 32,000 / 8,788 | **42,587 / 12,204** | **3.49×**, across feasible loads | **37.17 / 38.51** | Different atom counts |
+Both backends update parameters using the same objective and optimizer within
+each row. Ordinary-model steps use MSE(E/N) + 10 MSE(F), AdamW with learning
+rate `1e-3` and weight decay `0.01`. Pretrained steps use the same loss with
+learning rate `3e-5` and zero weight decay. AdamW foreach/fused options are
+disabled on both sides. Ratios compare the same atom count within each row.
 
-At 16,384 atoms with three active elements, HPX additionally records
-**189,209 atoms/s and 3.85 GiB** for OMat-0 and **53,832 atoms/s and 11.97 GiB**
-for MH-1, using the same complete-training-step timing scope.
+Additional recorded large-graph HPX training points use the same full-step
+timing scope. They are separate from the matched cuEq rows above.
 
-For MH-1, cuEq runs out of GPU memory at 16,384 atoms. Its best recorded
-successful throughput is at 8,788 atoms. HPX trains **3.64× as many atoms** at
-32,000 while using slightly less process memory. This row compares throughput
-at each backend's feasible load, rather than a same-size training-step ratio.
-At 16,384 atoms, HPX also records 37,105 atoms/s and a 23.32 GiB process peak.
+| Model | Active elements | Atoms | HPX atoms/s | Process peak (GiB) |
+|---|---:|---:|---:|---:|
+| C64, `Lh=1, Le=3`, two interactions | 89 | 94,080 | **470,019** | **8.64** |
+| MH-1 | 3 | 16,384 | **53,832** | **11.97** |
+| MH-1 | 89 | 32,000 | **42,587** | **37.17** |
 
-For ordinary C64 with `Lh=1, Le=3` and two interactions, the newer training
-path records **470,019 atoms/s at 94,080 atoms and 89 active elements**, with
-an **8.64 GiB** process peak.
+#### Complete energy + force inference
 
-The manuscript's independent training-size scan, using reciprocal graphs with
+| Model | Active elements | Atoms | HPX / cuEq atoms/s | Speedup | HPX / cuEq process peak (GiB) | Process memory saved | Allocated memory saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C64, `Lh=Le=3` | 4 | 32,768 | **660,467 / 112,515** | **5.87×** | **2.30 / 26.74** | **91.4%** | **93.2%** |
+| C128, `Lh=Le=3` | 4 | 16,384 | **294,927 / 60,506** | **4.87×** | **1.88 / 26.53** | **92.9%** | **94.8%** |
+| OMat-0 Medium | 3 | 16,384 | **930,985 / 110,726** | **8.41×** | **1.33 / 13.96** | **90.4%** | **95.2%** |
+| MH-1 | 3 | 16,384 | **215,418 / 42,788** | **5.03×** | **3.67 / 26.88** | **86.4%** | **86.5%** |
+
+These model-evaluation rates exclude neighbor construction and complete
+LAMMPS integration. GPU-resident ordinary-model calls and host-to-host
+pretrained-model calls retain their respective timing scopes above.
+
+#### Recorded training capacity
+
+The manuscript's independent fixed-composition training-size scan, using reciprocal graphs with
 50 directed edges per atom, gives the following completed-size/OOM brackets.
 Memory is peak **allocated** GPU memory at each backend's own largest completed
-size. These capacity records retain their original scan timings and are
-separate from the newer training-throughput measurements above.
+size. These archived capacity records are separate from the current throughput
+measurements above.
 
 | Model | HPX largest completed / first tested OOM | cuEq largest completed / first tested OOM | Completed-size ratio | HPX / cuEq allocated peak at own largest size (GiB) |
 |---|---:|---:|---:|---:|
@@ -171,9 +195,10 @@ use cuEq.
 HPX keeps the full graph topology on the host and evaluates bounded GPU pages
 when a graph exceeds its single-block budget. All message-passing dependencies
 are included in each page's computation. The following **confirmed physical
-cutoff-graph endpoints** use periodic replicas, a 6 Å cutoff, and complete
-energy-and-force evaluations. Peak throughput and throughput at the largest
-size are separate measurements.
+cutoff-graph endpoints** use MgO replicas for C64/C128 and LiPS replicas for
+OMat-0/MH-1, with a 6 Å cutoff and complete energy-and-force evaluations.
+Capacity counts apply to these fixed compositions and graph densities. Peak
+throughput and throughput at the largest size are separate measurements.
 
 | Model | Confirmed atoms on one GPU | Throughput at this size (atoms/s) | Process GPU peak (GiB) | Host RSS peak (GiB) |
 |---|---:|---:|---:|---:|
