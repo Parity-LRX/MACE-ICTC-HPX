@@ -3,8 +3,9 @@
 
 from functools import partial
 from os import getenv
-from threading import Lock
+from threading import RLock
 from types import SimpleNamespace
+from weakref import ref
 
 import torch
 import triton
@@ -14,6 +15,7 @@ from triton.language.extra.cuda import libdevice
 from ..species_linear import grouped_species_linear
 from ..indexing import wide_offsets
 from .native_launch import Launches, launch, supported as native_launch_supported
+from .ordinary_zbl import radial_term as ordinary_zbl_radial
 
 
 @triton.jit
@@ -104,14 +106,14 @@ def _edge_geometry(P, CELL, S, T, L, V, R, U, X, J, SHORT, edges,
 def _first_message(TABLE, X, J, Y, PTR, ARCS, S, T, TYPE, OUT, C: tl.constexpr,
                    HDIM: tl.constexpr, SPECIES: tl.constexpr, INTERVALS: tl.constexpr,
                    ORDER: tl.constexpr, L: tl.constexpr, BLOCK: tl.constexpr, REDUCE: tl.constexpr,
-                   WIDE: tl.constexpr=False):
+                   WIDE: tl.constexpr=False, SENDER_ONLY: tl.constexpr=False):
     node, tile, degree = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     if WIDE:
         node = node.to(tl.int64)
     channels = tile*BLOCK + tl.arange(0, BLOCK)
     relative = tl.arange(0, 16)
     begin, end = tl.load(PTR+node), tl.load(PTR+node+1)
-    receiver_type = 0 if SPECIES == 1 else tl.load(TYPE+node)
+    receiver_type = 0 if SPECIES == 1 or SENDER_ONLY else tl.load(TYPE+node)
     for ell in tl.static_range(L+1):
         if degree == ell:
             width: tl.constexpr = 2*ell+1
@@ -151,7 +153,11 @@ def _first_message(TABLE, X, J, Y, PTR, ARCS, S, T, TYPE, OUT, C: tl.constexpr,
                 else:
                     acc = tl.dot(harmonic, gate, acc, input_precision="ieee")
             result = tl.sum(acc, axis=1) if REDUCE else acc
-            tl.store(OUT+node*C*HDIM+start*C+channels[None, :]*width+components[:, None], result,
+            if SENDER_ONLY:
+                index = channels[None, :] + components[:, None]*C
+            else:
+                index = channels[None, :]*width + components[:, None]
+            tl.store(OUT+node*C*HDIM+start*C+index, result,
                      (components[:, None] < width) & (channels[None, :] < C))
 
 
@@ -159,7 +165,8 @@ def _first_message(TABLE, X, J, Y, PTR, ARCS, S, T, TYPE, OUT, C: tl.constexpr,
 def _first_adjoint(TABLE, X, J, Y, S, T, TYPE, G, DH, DR, edges, receivers, C: tl.constexpr,
                    HDIM: tl.constexpr, SPECIES: tl.constexpr, INTERVALS: tl.constexpr,
                    ORDER: tl.constexpr, L: tl.constexpr, BC: tl.constexpr, BONDS: tl.constexpr,
-                   ADD_RADIAL: tl.constexpr, COMPACT: tl.constexpr, WIDE: tl.constexpr=False):
+                   ADD_RADIAL: tl.constexpr, COMPACT: tl.constexpr, WIDE: tl.constexpr=False,
+                   SENDER_ONLY: tl.constexpr=False):
     block = tl.program_id(0)
     if WIDE:
         block = block.to(tl.int64)
@@ -172,8 +179,12 @@ def _first_adjoint(TABLE, X, J, Y, S, T, TYPE, G, DH, DR, edges, receivers, C: t
     zt = 0 if SPECIES == 1 else tl.load(TYPE+target, active, 0)
     coordinate = tl.load(X+edge, active, 0.)[:, None]
     stride: tl.constexpr = (L+1)*C
-    first = ((zt*SPECIES+zs)*INTERVALS+bin_id)[:, None]*(ORDER+1)*stride
-    second = ((zs*SPECIES+zt)*INTERVALS+bin_id)[:, None]*(ORDER+1)*stride
+    if SENDER_ONLY:
+        first = (zs*INTERVALS+bin_id)[:, None]*(ORDER+1)*stride
+        second = (zt*INTERVALS+bin_id)[:, None]*(ORDER+1)*stride
+    else:
+        first = ((zt*SPECIES+zs)*INTERVALS+bin_id)[:, None]*(ORDER+1)*stride
+        second = ((zs*SPECIES+zt)*INTERVALS+bin_id)[:, None]*(ORDER+1)*stride
     valid = active[:, None] & (channel[None, :] < C)
     valid_target = valid & (target[:, None] < receivers) if COMPACT else valid
     valid_source = valid & (source[:, None] < receivers) if COMPACT else valid
@@ -198,7 +209,10 @@ def _first_adjoint(TABLE, X, J, Y, S, T, TYPE, G, DH, DR, edges, receivers, C: t
         if ell % 2:
             b, db = -b, -db
         for m in tl.static_range(2*ell+1):
-            index = ell*ell*C+channel*(2*ell+1)+m
+            if SENDER_ONLY:
+                index = (ell*ell+m)*C+channel
+            else:
+                index = ell*ell*C+channel*(2*ell+1)+m
             gt = tl.load(G+target[:, None]*C*HDIM+index[None, :], valid_target, 0.)
             gs = tl.load(G+source[:, None]*C*HDIM+index[None, :], valid_source, 0.)
             h = tl.load(Y+edge*HDIM+ell*ell+m, active, 0.)
@@ -411,7 +425,9 @@ def _linear_readout_adjoint(DX, W, OWNED, nodes, C: tl.constexpr, STRIDE: tl.con
 
 @triton.jit
 def _edge_adjoint(V, R, A, B, G, H, J, OUT, edges, SCALE: tl.constexpr, BLOCK: tl.constexpr,
-                  COMBINED: tl.constexpr, WIDE: tl.constexpr=False):
+                  COMBINED: tl.constexpr, WIDE: tl.constexpr=False,
+                  ZPAIR=None, ZTYPES=None, ZSRC=None, ZDST=None, ZMASK=None, ZROWS=None,
+                  ZSPECIES: tl.constexpr=0, ZINNER: tl.constexpr=0., ZOUTER: tl.constexpr=0.):
     block = tl.program_id(0)
     if WIDE:
         block = block.to(tl.int64)
@@ -424,6 +440,18 @@ def _edge_adjoint(V, R, A, B, G, H, J, OUT, edges, SCALE: tl.constexpr, BLOCK: t
         radius_gradient += tl.load(B+e, active, 0.)
     radius_gradient = radius_gradient.to(tl.float64)
     radius_gradient *= tl.full((), SCALE*2., tl.float64)
+    if ZPAIR is not None:
+        source = tl.load(ZSRC+e, valid, 0)
+        target = tl.load(ZDST+e, valid, 0)
+        zs = tl.load(ZTYPES+source, valid, 0)
+        zt = tl.load(ZTYPES+target, valid, 0)
+        if ZMASK is not None:
+            ms = tl.load(ZMASK+source, valid & (source<ZROWS), 0).to(tl.float64)
+            mt = tl.load(ZMASK+target, valid & (target<ZROWS), 0).to(tl.float64)
+        else:
+            ms = (valid & (source<ZROWS)).to(tl.float64)
+            mt = (valid & (target<ZROWS)).to(tl.float64)
+        radius_gradient += ordinary_zbl_radial(r, zs, zt, ZPAIR, ZSPECIES, ZINNER, ZOUTER)*(ms+mt)
     dot = tl.full((BLOCK,), 0., tl.float64)
     ux, uy, uz = tl.full((BLOCK,), 0., tl.float64), tl.full((BLOCK,), 0., tl.float64), tl.full((BLOCK,), 0., tl.float64)
     gx, gy, gz = ux, uy, uz
@@ -731,6 +759,24 @@ def _prepared_radial(table, model, specs):
 class FrozenInference:
     """Frozen CUDA execution with explicit coordinate adjoints and live shapes."""
 
+    _ordinary_zbl = None
+    _first_basis = None
+    _vector_angular = None
+    _ordinary_readouts = None
+    _c64_spec = None
+    _c64_mode = "off"
+    _c64_capacity_guard = False
+    _auto_messages_enabled = False
+    _auto_message_scope = None
+    _c64_first = None
+    _c64_first_page = 0
+    _c64_model_ref = None
+    _first_factored = False
+    _general_first_moments = False
+    _general_receiver_message = False
+    _receiver_grouping = "original"
+    _shared_forward_enabled = False
+
     @torch.no_grad()
     def __init__(self, plan, matrices, channel_projection):
         from ..generated_direction_harmonics import _plan as angular_plan
@@ -747,17 +793,108 @@ class FrozenInference:
         self.angular = angular_plan(sample, self.degree)
         self.angular_add = angular_plan(sample, self.degree, accumulate_adjoint=True)
         self.first_q = torch.cat(tuple(q.flatten() for _, _, q in plan._first_specs))
-        self.first_table = _prepared_radial(table, model, plan._first_specs)
+        from .frozen_first_windows import FirstArena, fallback_bytes
+
+        self.first_arena_bytes = fallback_bytes(model, table)
+        self._first_arena = FirstArena(sample, self.first_arena_bytes) if self.first_arena_bytes else None
+        self.first_table = (_prepared_radial(table, model, plan._first_specs)
+                            if self._first_arena is None else None)
         self.circuits = tuple(_Circuit(p.symmetric_contractions, sample) for p in model.products)
+        self._first_basis = self._vector_angular = None
+        if getenv("HPX_ORDINARY_FIRST_BASIS_FUSION", "1") == "1":
+            from .frozen_first_basis import prepare_first_basis
+
+            self._first_basis = prepare_first_basis(
+                self.circuits[0], model.products[0].symmetric_contractions, self.first_q)
+        if getenv("HPX_ORDINARY_VECTOR_HARMONICS", "1") == "1":
+            from .frozen_first_basis import vector_harmonics_kernel
+
+            self._vector_angular = vector_harmonics_kernel(self.angular)
         self.specs = plan._message_specs
         self._degree_workspaces = {}
         self._receiver_specs = None
         self.receiver_workspace = "auto"
         self._native_extension = None
         self._host_schedule = None
-        self._host_lock = Lock()
+        self._host_lock = RLock()
+        self._c64_spec = None
+        self._c64_first = None
+        self._ordinary_receiver_specs = {}
+        self._ordinary_forward_specs = {}
+        frozen_default = (sample.is_cuda and sample.dtype == torch.float32 and not torch.version.hip
+                          and torch.cuda.get_device_capability(sample.device) == (8, 0)
+                          and self.degree in (1, 2, 3) and len(model.interactions) >= 2
+                          and table.degree == 3 and not model.training
+                          and not any(p.requires_grad for p in model.parameters()))
+        c64_family = (c == 64 and model.lmax == 1 and self.degree == 3
+                      and len(model.interactions) == 2 and table.degree == 3)
+        c64_default = frozen_default and c64_family
+        shared_default = (frozen_default and c >= 64 and self.degree == 3
+                          and not (c64_family and getenv("HPX_ORDINARY_C64_MESSAGE") is not None))
+        shared_policy = getenv("HPX_ORDINARY_SHARED_FORWARD", "1" if shared_default else "0")
+        if shared_policy not in ("0", "1"):
+            raise ValueError("HPX_ORDINARY_SHARED_FORWARD must be 0 or 1")
+        self._shared_forward_enabled = shared_policy == "1"
+        self._shared_forward_options = (64 if c <= 64 else 128, 56, 16)
+        if self._shared_forward_enabled:
+            self._shared_forward_options = (
+                int(getenv("HPX_ORDINARY_SHARED_FORWARD_TILE", str(self._shared_forward_options[0]))),
+                int(getenv("HPX_ORDINARY_SHARED_FORWARD_FIELDS", "56")),
+                int(getenv("HPX_ORDINARY_SHARED_FORWARD_WINDOW", "16")))
+            tile, fields, window = self._shared_forward_options
+            if tile not in (32, 64, 128) or fields not in (32, 48, 56, 64) or window not in (8, 16):
+                raise ValueError("Shared forward requires tile 32/64/128, fields 32/48/56/64 and window 8/16")
+        self._c64_first_page = 0
+        first_factored = getenv("HPX_ORDINARY_FIRST_FACTORED", "1")
+        if first_factored not in ("0", "1"):
+            raise ValueError("HPX_ORDINARY_FIRST_FACTORED must be 0 or 1")
+        self._first_factored = first_factored == "1"
+        general_first = getenv("HPX_ORDINARY_FIRST_MOMENTS")
+        general_receiver = getenv("HPX_ORDINARY_RECEIVER_MESSAGE")
+        for name, policy in (("HPX_ORDINARY_FIRST_MOMENTS", general_first),
+                             ("HPX_ORDINARY_RECEIVER_MESSAGE", general_receiver)):
+            if policy not in (None, "0", "1"):
+                raise ValueError(f"{name} must be 0 or 1")
+        # Keep legacy C64 opt-outs and explicit development schedules. A new
+        # common flag takes precedence; absent flags use the validated family.
+        if general_first is None and not (c64_family and getenv("HPX_ORDINARY_C64_FIRST_MOMENTS") is not None):
+            general_first = "1" if frozen_default else None
+        if general_receiver is None and not (c64_family and getenv("HPX_ORDINARY_C64_MESSAGE") is not None):
+            general_receiver = "1" if frozen_default else None
+        self._general_first_moments = general_first == "1"
+        self._general_receiver_message = general_receiver == "1"
+        self._receiver_grouping = (getenv("HPX_ORDINARY_RECEIVER_GROUPS", "input" if frozen_default else "original")
+                                   if self._general_receiver_message else "original")
+        if self._receiver_grouping not in ("original", "input"):
+            raise ValueError("HPX_ORDINARY_RECEIVER_GROUPS must be original or input")
+        first_policy = (general_first if general_first is not None else
+                        getenv("HPX_ORDINARY_C64_FIRST_MOMENTS", "1" if c64_default else "0"))
+        if first_policy not in ("0", "1"):
+            raise ValueError("HPX_ORDINARY_C64_FIRST_MOMENTS must be 0 or 1")
+        if first_policy == "1":
+            first_page = int(getenv("HPX_ORDINARY_FIRST_MOMENTS_TILE",
+                                   getenv("HPX_ORDINARY_C64_FIRST_TILE", "32768")))
+            if not 1 <= first_page <= 32768:
+                raise ValueError("Frozen first-moment tile must be in [1, 32768]")
+            self._c64_first_page = first_page
+        self._c64_model_ref = ref(model)
+        self._c64_first_specs, self._c64_first_odd = plan._first_specs, plan._odd
+        self._c64_mode = getenv("HPX_ORDINARY_C64_MESSAGE", "receiver48" if c64_default else "off")
+        if general_receiver == "0":
+            self._c64_mode = "off"
+        if self._c64_mode != "off":
+            from .frozen_c64_message import _MODES
+
+            if self._c64_mode not in _MODES:
+                raise ValueError(f"HPX_ORDINARY_C64_MESSAGE must be one of {', '.join(_MODES)}")
         self.scale = float(model.energy_output_scale) if model.energy_output_scale is not None else 1.
         self.shift = float(model.energy_output_shift) if model.energy_output_shift is not None else 0.
+        self._ordinary_zbl = getattr(plan, "_ordinary_zbl", None)
+        self._ordinary_readouts = None
+        if getenv("HPX_ORDINARY_FP32_HIDDEN_READOUT", "1") == "1":
+            from .ordinary_readout import energy_readouts, final_readout
+
+            self._ordinary_readouts = energy_readouts, final_readout
         self.head1, self.head2 = tuple(float(model._readout_head_scale(i, sample.double())) for i in (0, 1))
         readout = model.last_layer_energy_readout
         w2, final = (_fp64_readout_weight(layer) for layer in (readout.linear_1, readout.linear_2))
@@ -805,6 +942,210 @@ class FrozenInference:
             first = torch.cat((self.energy2_first, linear), dim=1)
             second = torch.cat((self.energy2_second, self.energy2_second.new_zeros((1, c))))
             self._batched_readout_weights = first, second
+
+    @staticmethod
+    def _physical_terms(feature_exchange):
+        return feature_exchange is None or getattr(feature_exchange, "capacity_physical_terms", True)
+
+    def _local_c64_message(self, graph, complete_local, recorder):
+        qualified = (self._c64_mode != "off" and complete_local and recorder is None
+                     and not self._degree_workspaces and len(self.circuits) == 2
+                     and self.channels == 64 and self.degree == 3 and self.table.degree == 3
+                     and self.spec["plan"].get("xdim") == 256
+                     and graph.num_atoms >= 4096 and graph.num_bonds >= 16384)
+        if not qualified:
+            self._c64_spec = None
+            return None
+        # Capacity admission is sized for the original coefficient bank.
+        # Single traversal shares it; packed variants need an extra bank.
+        scope = self._auto_context(graph, recorder)
+        admitted = scope is not None and scope.complete
+        mode = (self._c64_mode if not self._c64_capacity_guard
+                or admitted and self._c64_mode in ("single", "receiver0", "receiver48") else "single")
+        stream = torch.cuda.current_stream(self.spec["radial_table"].device)
+        if (self._c64_spec is None or self._c64_spec.get("_c64_stream") != stream
+                or self._c64_spec.get("_c64_mode") != mode):
+            self._c64_spec = None
+            from .frozen_c64_message import prepare
+
+            local = prepare(self.spec, self.table.degree, mode=mode)
+            if local is not None:
+                local.update(_c64_stream=stream, _c64_mode=mode)
+            self._c64_spec = local
+        return self._c64_spec
+
+    def _local_c64_first(self, graph, complete_local, recorder, folded_first):
+        scope = self._auto_context(graph, recorder)
+        admitted = scope is not None and scope.complete
+        qualified = (self._c64_first_page > 0 and complete_local and folded_first
+                     and recorder is None and (not self._c64_capacity_guard or admitted)
+                     and graph.num_atoms >= 4096 and graph.num_bonds >= 16384
+                     and not torch.is_inference_mode_enabled() and not torch.is_autocast_enabled("cuda")
+                     and not torch.backends.cuda.matmul.allow_tf32)
+        if not self._general_first_moments:
+            qualified = (qualified and not self._degree_workspaces and len(self.circuits) == 2
+                         and self.channels == 64 and self.degree == 3 and self.table.degree == 3
+                         and self.spec["plan"].get("xdim") == 256)
+        window_bytes = scope.first_budget if admitted else 1 << 30
+        if qualified and self._c64_capacity_guard:
+            from .frozen_first_moments import full_workspace_bytes
+
+            model = None if self._c64_model_ref is None else self._c64_model_ref()
+            required = (None if model is None else
+                        full_workspace_bytes(model, self.table, graph, self._c64_first_page,
+                                             window_bytes=window_bytes))
+            qualified = required is not None and required <= scope.first_budget
+            self._auto_message_diagnostics.update(first_required_bytes=required,
+                                                  first_admitted=qualified)
+        if not qualified:
+            self._c64_first = None
+            return None
+        stream = torch.cuda.current_stream(graph.device)
+        if (self._c64_first is None or not self._c64_first.matches(graph, stream)
+                or getattr(self._c64_first, "planned_bytes", 0) > window_bytes):
+            self._c64_first = None
+            model = None if self._c64_model_ref is None else self._c64_model_ref()
+            if model is not None and len(graph._species) > 3:
+                from .frozen_c64_first import _full_receivers
+                from .frozen_first_sender import prepare_sender
+
+                if self._first_factored:
+                    from .frozen_first_factored import prepare_factored
+
+                    self._c64_first = prepare_factored(model, self.table, self._c64_first_specs,
+                        self._c64_first_odd, graph, page=self._c64_first_page, budget=window_bytes,
+                        capacity_complete=admitted, consume=True)
+                if self._c64_first is None and _full_receivers(graph, admitted):
+                    self._c64_first = prepare_sender(model, self.table, self._c64_first_specs,
+                        self._c64_first_odd, graph, graph.num_atoms, page=self._c64_first_page,
+                        budget=window_bytes)
+            if model is not None and self._c64_first is None:
+                if self._general_first_moments:
+                    from .frozen_first_moments import prepare
+                else:
+                    from .frozen_c64_first import prepare
+
+                self._c64_first = prepare(model, self.table, self._c64_first_specs,
+                                          self._c64_first_odd, graph, self._c64_first_page,
+                                          capacity_complete=admitted, window_bytes=window_bytes)
+        if admitted and len(graph._species) > 3:
+            self._auto_message_diagnostics.update(
+                first_admitted=self._c64_first is not None,
+                first_required_bytes=getattr(self._c64_first, "planned_bytes", None))
+        return self._c64_first
+
+    def _auto_context(self, graph, recorder=None):
+        scope = self._auto_message_scope
+        return (scope if self._auto_messages_enabled and self._c64_capacity_guard
+                and recorder is None and scope is not None and scope.graph_ref() is graph else None)
+
+    def _bounded_first(self, graph, receivers, rows=None):
+        """Replay the ordinary first message with the caller's chosen basis."""
+        from .frozen_first_windows import prepare_window
+
+        model = self._c64_model_ref()
+        if model is None:
+            raise RuntimeError("Rebind the ordinary first message to a live frozen model")
+        helper = prepare_window(model, self.table, self._c64_first_specs, self._c64_first_odd,
+            graph, receivers, rows=rows, page=self._c64_first_page or 32768,
+            arena=self._first_arena, budget=self.first_arena_bytes)
+        if helper is None:
+            raise RuntimeError("Invalid ordinary first-message window metadata or workspace")
+        return helper
+
+    def _auto_prefix_first(self, graph, feature_exchange, recorder=None):
+        from ...interfaces.layer_prefix import DependencyPrefix
+
+        scope = self._auto_context(graph, recorder)
+        if (scope is None or scope.complete or len(self.circuits) != 2
+                or not isinstance(feature_exchange, DependencyPrefix)
+                or not self.compact_receivers_enabled(graph, feature_exchange)
+                or not self._c64_first_page or self._first_basis is None):
+            return None
+        model = None if self._c64_model_ref is None else self._c64_model_ref()
+        if model is None:
+            return None
+        from .frozen_first_moments import prepare_prefix
+
+        rows = feature_exchange.owned_nodes
+        # Neither the first state nor its projected field exists during the
+        # first message. They are also dead after the bilayer VJP returns.
+        # Borrow only their existing byte allowance, without changing a page.
+        budget = 4*rows*(self.first_map.input_size+self.first_map.output_size)
+        helper = prepare_prefix(model, self.table, self._c64_first_specs,
+            self._c64_first_odd, graph, rows, page=self._c64_first_page, scratch_bytes=budget)
+        self._auto_message_diagnostics.update(first_prefix_admitted=helper is not None,
+            first_prefix_budget_bytes=budget,
+            first_prefix_planned_bytes=0 if helper is None else helper.planned_bytes)
+        return helper
+
+    def _receiver_message_allowed(self, graph, complete_local, recorder=None):
+        return (self._general_receiver_message and recorder is None
+                and (complete_local and not self._c64_capacity_guard
+                     or self._auto_context(graph, recorder) is not None) and graph.num_atoms >= 4096
+                and graph.num_bonds >= 16384)
+
+    def _shared_forward_allowed(self, graph, complete_local, recorder=None):
+        return (self._shared_forward_enabled and recorder is None
+                and (complete_local and not self._c64_capacity_guard
+                     or self._auto_context(graph, recorder) is not None) and graph.num_atoms >= 4096
+                and graph.num_bonds >= 16384)
+
+    def _shared_message(self, graph, spec, x, y, coordinate, interval, out, *, recorder=None):
+        # Cache compiled modules only. Dynamic C64 specs may carry packed GPU
+        # coefficient banks which must not survive graph or stream retirement.
+        key = "c64" if spec is self._c64_spec else id(spec)
+        signature = id(spec["plan"]), id(spec["projection"]), bool(spec.get("receiver_compact"))
+        cached = self._ordinary_forward_specs.get(key)
+        if cached is None or cached[0] != signature:
+            from .frozen_shared_forward import prepare
+
+            tile, fields, window = self._shared_forward_options
+            local = prepare(spec, self.table.degree, tile=tile, fields=fields, window=window)
+            cached = signature, None if local is None else local["forward_extension"]
+            self._ordinary_forward_specs[key] = cached
+        local = spec if cached[1] is None else dict(spec, forward_extension=cached[1])
+        return self._message(graph, local, x, y, coordinate, interval, out, recorder=recorder)
+
+    def _receiver_message_adjoint(self, graph, spec, x, y, coordinate, interval, v, dx, dy, dr,
+                                  *, recorder=None):
+        # Degree workspaces pass each original part spec through this callback.
+        # Do not replace the parent spec: its identity selects bounded storage.
+        if spec is not self._c64_spec and spec.get("receiver_extension") is None:
+            stream = torch.cuda.current_stream(x.device)
+            key = id(spec)
+            cached = self._ordinary_receiver_specs.get(key)
+            if cached is None or cached[0] is not spec or cached[1] != stream:
+                from .frozen_receiver_message import prepare
+
+                local = prepare(spec, self.table.degree, grouping=self._receiver_grouping)
+                cached = spec, stream, spec if local is None else local
+                self._ordinary_receiver_specs[key] = cached
+            spec = cached[2]
+        return self._message_adjoint(graph, spec, x, y, coordinate, interval, v, dx, dy, dr,
+                                     recorder=recorder)
+
+    def _zbl_arguments(self, graph, types, mask, rows, *, enabled=True):
+        zbl = self._ordinary_zbl if enabled else None
+        if zbl is None:
+            return (None, None, None, None, None, None), {}
+        return ((zbl.pair_params, types, graph._source, graph._receiver, mask, rows),
+                dict(ZSPECIES=zbl.species, ZINNER=zbl.inner, ZOUTER=zbl.outer))
+
+    def _physical_rows(self, graph, feature_exchange):
+        prefix = getattr(graph, "_capacity_layer_atoms", None)
+        if prefix is not None:
+            return prefix[-1]
+        if self.compact_receivers_enabled(graph, feature_exchange):
+            return feature_exchange.owned_nodes
+        return graph.num_atoms
+
+    @staticmethod
+    def _complete_local(graph, stress, owned_mask, feature_exchange, recorder=None):
+        return (not stress and owned_mask is None and feature_exchange is None
+                and getattr(graph, "_frozen_local", True) is True
+                and getattr(graph, "_capacity_layer_atoms", None) is None
+                and getattr(graph, "_owned_nodes", graph.num_atoms) == graph.num_atoms)
 
     def _batched_readouts(self, a, b, element, mask, atomic):
         first_by_element, second = self._batched_readout_weights
@@ -856,11 +1197,16 @@ class FrozenInference:
                           (x, y, table, coordinate, interval, source, target, result, dx, dy, dr, nodes, edges))
 
     def _message(self, graph, spec, x, y, coordinate, interval, out, *, recorder=None):
-        self._clear(out, recorder)
+        forward = spec.get("forward_extension")
+        if forward is None:
+            self._clear(out, recorder)
         if recorder is not None:
+            if forward is not None:
+                raise RuntimeError("Shared message forward cannot enter a recorded launch")
             self._record_polynomial(recorder, graph, x, y, coordinate, interval, out)
             return
-        spec["polynomial_extension"].polynomial_forward(
+        extension = spec["polynomial_extension"] if forward is None else forward
+        extension.polynomial_forward(
             x, y, spec["unit"], spec["radial_table"], coordinate, interval, graph._source, graph._receiver,
             x.new_empty(0), getattr(graph, "_message_pointer", graph._pointer), graph._incidences,
             graph._source.new_empty(0), out, 0, True)
@@ -868,6 +1214,12 @@ class FrozenInference:
     def _message_adjoint(self, graph, spec, x, y, coordinate, interval, v, dx, dy, dr, *, recorder=None):
         if recorder is not None:
             self._record_polynomial(recorder, graph, x, y, coordinate, interval, v, dx, dy, dr)
+            return
+        receiver = spec.get("receiver_extension")
+        if receiver is not None:
+            receiver.receiver_adjoint(x, y, spec["radial_table"], coordinate, interval,
+                graph._source, graph._receiver, getattr(graph, "_message_pointer", graph._pointer),
+                graph._incidences, v, dx, dy, dr)
             return
         spec["polynomial_extension"].polynomial_adjoint(
             x, y, spec["radial_table"], coordinate, interval, graph._source, graph._receiver, v, dx, dy, dr)
@@ -878,6 +1230,10 @@ class FrozenInference:
         from .degree_workspace import DegreeWorkspace
 
         self._receiver_specs = None
+        self._c64_spec = None
+        self._c64_first = None
+        self._ordinary_receiver_specs = {}
+        self._ordinary_forward_specs = {}
         if groups < 2:
             self._degree_workspaces = {}
             return
@@ -929,28 +1285,31 @@ class FrozenInference:
         return spec["plan"]["odim"] if workspace is None else workspace.width
 
     def _project_message(self, graph, spec, mapping, types, x, y, coordinate, interval, storage, *, recorder=None,
-                         owned_nodes=None):
+                         owned_nodes=None, shared_forward=False):
+        message = self._shared_message if shared_forward else self._message
         workspace = self._degree_workspaces.get(id(spec))
         if workspace is not None:
-            return workspace.project(self._message, graph, x, y, coordinate, interval, storage,
+            return workspace.project(message, graph, x, y, coordinate, interval, storage,
                                      owned_nodes=owned_nodes)
         width = spec["plan"]["odim"]
         receivers = owned_nodes if spec.get("receiver_compact", False) else x.size(0)
         paths = storage[:receivers*width].view(receivers, width)
-        self._message(graph, spec, x, y, coordinate, interval, paths, recorder=recorder)
+        message(graph, spec, x, y, coordinate, interval, paths, recorder=recorder)
         return mapping.apply(paths, types, recorder=recorder, owned_nodes=owned_nodes)
 
     def _projected_message_adjoint(self, graph, spec, mapping, types, x, y, coordinate, interval, gradient,
-                                   storage, dx, dy, dr, *, recorder=None, owned_nodes=None):
+                                   storage, dx, dy, dr, *, recorder=None, owned_nodes=None,
+                                   receiver_message=False):
+        adjoint = self._receiver_message_adjoint if receiver_message else self._message_adjoint
         workspace = self._degree_workspaces.get(id(spec))
         if workspace is not None:
-            workspace.adjoint(self._message_adjoint, graph, x, y, coordinate, interval, gradient, storage, dx, dy, dr)
+            workspace.adjoint(adjoint, graph, x, y, coordinate, interval, gradient, storage, dx, dy, dr)
             return
         width = spec["plan"]["odim"]
         receivers = gradient.size(0) if spec.get("receiver_compact", False) else x.size(0)
         paths = storage[:receivers*width].view(receivers, width)
         mapping.apply(gradient, types, adjoint=True, out=paths, recorder=recorder, owned_nodes=owned_nodes)
-        self._message_adjoint(graph, spec, x, y, coordinate, interval, paths, dx, dy, dr, recorder=recorder)
+        adjoint(graph, spec, x, y, coordinate, interval, paths, dx, dy, dr, recorder=recorder)
 
     def capacity_geometry(self, graph, positions, cell, types, owned_nodes):
         """Prepare one page for an explicit single-layer checkpoint sweep.
@@ -960,6 +1319,10 @@ class FrozenInference:
         exchange. Only owner receiver rows enter the node kernels; the full
         page CSR remains available for collecting owner and halo forces.
         """
+        self._c64_spec = None
+        self._c64_first = None
+        self._ordinary_receiver_specs = {}
+        self._ordinary_forward_specs = {}
         if (len(self.circuits) < 3 or not graph.num_bonds
                 or not 0 < owned_nodes <= graph.num_atoms or cell.shape != (1, 3, 3)):
             raise ValueError("Single-layer capacity requires a nonempty ordinary owner page and one cell")
@@ -984,9 +1347,25 @@ class FrozenInference:
         launch(self.angular["kernel"], (triton.cdiv(edges, 256),), unit, unit, unit, y,
                unit, unit, edges, 0, True, True, 256, num_warps=4, enable_fp_fusion=True)
         _, rows = graph._model_species(self._atomic_numbers)
-        return SimpleNamespace(graph=graph, cell=cell, types=types, owned=owned_nodes,
+        page = SimpleNamespace(graph=graph, cell=cell, types=types, owned=owned_nodes,
             vector=vector, radius=radius, unit=unit, coordinate=coordinate, interval=interval,
             y=y, rows=self._receiver_rows(graph, rows, owned_nodes))
+        page.first_moments = None
+        if (self._page_messages_allowed(page) and self._general_first_moments
+                and self._c64_first_page and self._first_basis is not None):
+            from .frozen_first_moments import prepare_prefix
+
+            model = None if self._c64_model_ref is None else self._c64_model_ref()
+            if model is not None:
+                page.first_moments = prepare_prefix(model, self.table, self._c64_first_specs,
+                    self._c64_first_odd, graph, owned_nodes, rows=page.rows, page=self._c64_first_page)
+        if page.first_moments is None and self.first_table is None:
+            page.first_fallback = self._bounded_first(graph, owned_nodes, page.rows)
+        return page
+
+    def _page_messages_allowed(self, page):
+        return (self._auto_messages_enabled and self._c64_capacity_guard
+                and page.graph.num_atoms >= 4096 and page.graph.num_bonds >= 16384)
 
     def _capacity_first_basis(self, page):
         edges, hd = page.graph.num_bonds, (self.degree+1)**2
@@ -995,7 +1374,7 @@ class FrozenInference:
                y_first, edges, self.degree, False, 128, WIDE=wide_offsets(page.y, y_first))
         reduce_neighbors = edges >= 16384
         first_table, first_species = self.first_table, self.species
-        if reduce_neighbors and len(page.graph._species) == 1:
+        if first_table is not None and reduce_neighbors and len(page.graph._species) == 1:
             element = self._element_indices[page.graph._species[0]]
             first_table, first_species = first_table[element, element], 1
         return y_first, first_table, first_species, reduce_neighbors
@@ -1008,15 +1387,21 @@ class FrozenInference:
         if index == 0:
             if imported is not None:
                 raise ValueError("The first message has no imported feature input")
-            y_first, first_table, first_species, reduce_neighbors = self._capacity_first_basis(page)
             hd = (self.degree+1)**2
             message = page.y.new_empty(owned, self.channels*hd)
-            launch(_first_message, (owned, triton.cdiv(self.channels, 32), self.degree+1),
-                   first_table, page.coordinate, page.interval, y_first, graph._pointer,
-                   graph._incidences, graph._source, graph._receiver, types, message,
-                   self.channels, hd, first_species, self.table.intervals, self.table.degree,
-                   self.degree, 32, reduce_neighbors,
-                   WIDE=wide_offsets(message, first_table, y_first), num_warps=4)
+            if getattr(page, "first_moments", None) is not None:
+                page.first_moments.forward(page.coordinate, page.interval, page.y, message)
+            elif getattr(page, "first_fallback", None) is not None:
+                y_first, _, _, _ = self._capacity_first_basis(page)
+                page.first_fallback.forward(page.coordinate, page.interval, y_first, message)
+            else:
+                y_first, first_table, first_species, reduce_neighbors = self._capacity_first_basis(page)
+                launch(_first_message, (owned, triton.cdiv(self.channels, 32), self.degree+1),
+                       first_table, page.coordinate, page.interval, y_first, graph._pointer,
+                       graph._incidences, graph._source, graph._receiver, types, message,
+                       self.channels, hd, first_species, self.table.intervals, self.table.degree,
+                       self.degree, 32, reduce_neighbors,
+                       WIDE=wide_offsets(message, first_table, y_first), num_warps=4)
         else:
             if (imported is None or imported.dtype != torch.float32
                     or imported.shape != (graph.num_atoms, self.linear_ups[index-1].output_size)):
@@ -1024,7 +1409,8 @@ class FrozenInference:
             spec = self._compact_specs()[index-1]
             storage = imported.new_empty(owned*self._path_width(spec))
             message = self._project_message(graph, spec, self.message_maps[index-1], types,
-                imported, page.y, page.coordinate, page.interval, storage, owned_nodes=owned)
+                imported, page.y, page.coordinate, page.interval, storage, owned_nodes=owned,
+                shared_forward=self._page_messages_allowed(page) and self._shared_forward_enabled)
         return message
 
     def capacity_layer_forward(self, page, index, atomic, *, previous=None, imported=None,
@@ -1051,7 +1437,9 @@ class FrozenInference:
                 or previous.dtype != torch.float32 or imported.dtype != torch.float32):
             raise ValueError("The owner residual or imported layer field has an invalid shape/dtype")
         message = self.capacity_message_forward(page, index, imported=imported)
-        product = self.circuits[index].apply(message, types)
+        circuit = (self._first_basis if index == 0 and getattr(page, "first_moments", None) is not None
+                   else self.circuits[index])
+        product = circuit.apply(message, types)
         state = self.product_maps[index].apply(product, types)
         if index == 0:
             if self.first_sc is not None:
@@ -1072,9 +1460,11 @@ class FrozenInference:
                triton.next_power_of_2(self.channels), triton.next_power_of_2(self.hidden),
                self.head2, self.scale, self.shift, self.silu_scale, False,
                WIDE=wide_offsets(state, gradient), num_warps=4)
+        if self._ordinary_zbl is not None:
+            self._ordinary_zbl.atomic_add(graph, page.radius, types, atomic, owned_nodes=owned)
         return message, state, None, gradient
 
-    def _capacity_geometry_vjp(self, page, dy, dr, *, stress):
+    def _capacity_geometry_vjp(self, page, dy, dr, *, stress, physical_terms=False):
         """Return FP64 forces and normalized symmetric stress, as in evaluate."""
         graph, edges = page.graph, page.graph.num_bonds
         angular = torch.empty_like(page.unit)
@@ -1082,9 +1472,10 @@ class FrozenInference:
                page.unit, page.y, angular, page.unit, edges, 1, True, True, 256,
                num_warps=4, enable_fp_fusion=True)
         edge_grad = torch.empty_like(page.vector)
+        zargs, zoptions = self._zbl_arguments(graph, page.types, None, page.owned, enabled=physical_terms)
         launch(_edge_adjoint, (triton.cdiv(edges, 128),), page.vector, page.radius,
                dr, dr, angular, angular, page.interval, edge_grad, edges, self.table.scale,
-               128, True, WIDE=wide_offsets(page.vector, edge_grad), num_warps=4)
+               128, True, wide_offsets(page.vector, edge_grad), *zargs, num_warps=4, **zoptions)
         forces = page.vector.new_empty(graph.num_atoms, 3)
         launch(_node_forces, (graph.num_atoms, 3), graph._pointer, graph._incidences,
                edge_grad, forces, 128, WIDE=wide_offsets(forces), num_warps=4)
@@ -1115,21 +1506,30 @@ class FrozenInference:
                 or message.dtype != torch.float32 or gradient.dtype != torch.float32):
             raise ValueError("Invalid owner message or node cotangent for the requested layer")
         dp = self.product_maps[index].apply(gradient, types, adjoint=True)
-        dm = self.circuits[index].apply(message, types, dp, out=message)
+        circuit = (self._first_basis if index == 0 and getattr(page, "first_moments", None) is not None
+                   else self.circuits[index])
+        dm = circuit.apply(message, types, dp, out=message)
         if index == 0:
+            if getattr(page, "first_moments", None) is not None:
+                dy, dr = torch.empty_like(page.y), torch.zeros_like(page.coordinate)
+                page.first_moments.adjoint(page.coordinate, page.interval, page.y, dm, dy, dr)
+                return self._capacity_geometry_vjp(page, dy, dr, stress=stress, physical_terms=True)
             y_first, first_table, first_species, _ = self._capacity_first_basis(page)
             dy, dr = torch.empty_like(page.y), torch.empty_like(page.coordinate)
-            launch(_first_adjoint, (triton.cdiv(graph.num_bonds, 4),), first_table,
-                   page.coordinate, page.interval, y_first, graph._source, graph._receiver,
-                   types, dm, dy, dr, graph.num_bonds, owned, self.channels,
-                   (self.degree+1)**2, first_species, self.table.intervals, self.table.degree,
-                   self.degree, triton.next_power_of_2(self.channels), 4, False, True,
-                   WIDE=wide_offsets(dm, dy, first_table), num_warps=4)
+            if getattr(page, "first_fallback", None) is not None:
+                page.first_fallback.adjoint(page.coordinate, page.interval, y_first, dm, dy, dr.zero_())
+            else:
+                launch(_first_adjoint, (triton.cdiv(graph.num_bonds, 4),), first_table,
+                       page.coordinate, page.interval, y_first, graph._source, graph._receiver,
+                       types, dm, dy, dr, graph.num_bonds, owned, self.channels,
+                       (self.degree+1)**2, first_species, self.table.intervals, self.table.degree,
+                       self.degree, triton.next_power_of_2(self.channels), 4, False, True,
+                       WIDE=wide_offsets(dm, dy, first_table), num_warps=4)
             projected_dy = torch.empty_like(dy)
             launch(_project_first_harmonics, (triton.cdiv(graph.num_bonds, 128),), dy,
                    self.first_q, projected_dy, graph.num_bonds, self.degree, True, 128,
                    WIDE=wide_offsets(dy, projected_dy))
-            return self._capacity_geometry_vjp(page, projected_dy, dr, stress=stress)
+            return self._capacity_geometry_vjp(page, projected_dy, dr, stress=stress, physical_terms=True)
         if (imported is None or imported.dtype != torch.float32
                 or imported.shape != (graph.num_atoms, self.linear_ups[index-1].output_size)):
             raise ValueError("A message VJP requires its original full-page FP32 imported primal")
@@ -1139,7 +1539,8 @@ class FrozenInference:
         dy, dr = torch.zeros_like(page.y), torch.zeros_like(page.coordinate)
         self._projected_message_adjoint(graph, spec, self.message_maps[index-1], types,
             imported, page.y, page.coordinate, page.interval, dm, storage, dx, dy, dr,
-            owned_nodes=owned)
+            owned_nodes=owned,
+            receiver_message=self._page_messages_allowed(page) and self._general_receiver_message)
         skip = None
         if need_skip:
             skip = gradient.new_zeros(owned, self.product_maps[index-1].output_size)
@@ -1191,13 +1592,15 @@ class FrozenInference:
                False, False, 128, WIDE=wide_offsets(values), num_warps=4)
         return energy
 
-    def _multilayer_adjoint(self, graph, types, first, y, coordinate, interval, atomic, mask, feature_exchange=None):
+    def _multilayer_adjoint(self, graph, types, first, y, coordinate, interval, atomic, mask, feature_exchange=None,
+                            first_circuit=None, ordinary_readouts=None, receiver_message=False,
+                            shared_forward=False):
         from ...interfaces.ghost_features import FeatureVJP
 
         nodes, c = graph.num_atoms, self.channels
         release_scratch = (feature_exchange is not None and
                            getenv("ICTC_HP_RELEASE_ADJOINT_SCRATCH", "1") == "1")
-        circuits = self.circuits
+        circuits = self.circuits if first_circuit is None else (first_circuit, *self.circuits[1:])
         owned_nodes = getattr(feature_exchange, "owned_nodes", None)
         compact = self.compact_receivers_enabled(graph, feature_exchange)
         receivers = owned_nodes if compact else nodes
@@ -1244,7 +1647,8 @@ class FrozenInference:
                     break
                 exchanged.append(x)
             message = self._project_message(graph, spec, self.message_maps[index], types, x, y,
-                                            coordinate, interval, path_buffer, owned_nodes=owned_nodes)
+                                            coordinate, interval, path_buffer, owned_nodes=owned_nodes,
+                                            shared_forward=shared_forward)
             messages.append(message)
             product = circuits[index+1].apply(message, types, owned_nodes=owned_nodes)
             previous = state
@@ -1256,7 +1660,8 @@ class FrozenInference:
         owned = types if mask is None else mask
         if not prefix_seeded:
             grad = torch.empty_like(state)
-            launch(_final_readout, (receivers,), state, self.final_readout, self.energy2_output, owned, atomic, grad,
+            readout = _final_readout if ordinary_readouts is None else ordinary_readouts[1]
+            launch(readout, (receivers,), state, self.final_readout, self.energy2_output, owned, atomic, grad,
                    c, self.hidden, triton.next_power_of_2(c), triton.next_power_of_2(self.hidden),
                    self.head2, self.scale, self.shift, self.silu_scale, mask is not None,
                    WIDE=wide_offsets(state, grad), num_warps=4)
@@ -1272,7 +1677,8 @@ class FrozenInference:
             x = (self.linear_ups[index].apply(previous, types) if feature_exchange is None else exchanged.pop())
             dx = torch.zeros_like(x)
             self._projected_message_adjoint(graph, spec, self.message_maps[index], types, x, y, coordinate,
-                                            interval, dm, path_buffer, dx, dy, dr, owned_nodes=owned_nodes)
+                                            interval, dm, path_buffer, dx, dy, dr, owned_nodes=owned_nodes,
+                                            receiver_message=receiver_message)
             if feature_exchange is not None:
                 if release_scratch:
                     # These final readers are queued on the current Torch
@@ -1296,17 +1702,20 @@ class FrozenInference:
         return circuits[0].apply(first, types, da, out=first, owned_nodes=owned_nodes), dy, dr
 
     def _bilayer_adjoint(self, graph, types, first, y, y_first, coordinate, interval, atomic, mask,
-                         reduce_neighbors, angular, recorder, feature_exchange=None):
+                         reduce_neighbors, angular, recorder, feature_exchange=None,
+                         first_circuit=None, folded_first=False, ordinary_readouts=None, message_spec=None,
+                         receiver_message=False, shared_forward=False):
         nodes, edges, c = graph.num_atoms, graph.num_bonds, self.channels
         release_scratch = (feature_exchange is not None and recorder is None and
                            getenv("ICTC_HP_RELEASE_ADJOINT_SCRATCH", "1") == "1")
-        degree, spec = self.degree, self.spec
+        degree, spec = self.degree, self.spec if message_spec is None else message_spec
         owned_nodes = getattr(feature_exchange, "owned_nodes", None)
         compact = self.compact_receivers_enabled(graph, feature_exchange)
         receivers = owned_nodes if compact else nodes
         if compact:
             spec = self._compact_specs()[0]
-        first_circuit, second_circuit = self.circuits
+        second_circuit = self.circuits[1]
+        first_circuit = self.circuits[0] if first_circuit is None else first_circuit
         if getattr(feature_exchange, "capacity_vjp", False):
             # The rank-wide projected cotangent has already completed its
             # single reverse exchange. Recompute only this owner's first
@@ -1350,7 +1759,8 @@ class FrozenInference:
                 x = feature_exchange(x, False)
         path_buffer = x.new_empty(final_receivers*self._path_width(spec))
         second = self._project_message(graph, spec, self.second_map, types, x, y, coordinate, interval,
-                                       path_buffer, recorder=recorder, owned_nodes=final_owned)
+                                       path_buffer, recorder=recorder, owned_nodes=final_owned,
+                                       shared_forward=shared_forward)
         b = second_circuit.apply(second, types, recorder=recorder, owned_nodes=final_owned)
         if (self._batched_readout_weights is not None and recorder is None
                 and final_receivers >= 4096 and len(graph._species) == 1):
@@ -1365,7 +1775,8 @@ class FrozenInference:
         else:
             da = a.new_zeros(receivers, c) if final_receivers < receivers else a.new_empty(receivers, c)
             db = torch.empty_like(b)
-            launch(_energy_readouts, (final_receivers,),
+            readout = _energy_readouts if ordinary_readouts is None else ordinary_readouts[0]
+            launch(readout, (final_receivers,),
                 a, b, types, types if mask is None else mask, self.energy2_first, self.energy2_second,
                 self.energy2_output, self.energy_bias2, self.energy1, self.energy_bias1, atomic, da, db, final_receivers,
                 c, self.hidden, triton.next_power_of_2(c), triton.next_power_of_2(self.hidden), a.size(1),
@@ -1388,7 +1799,8 @@ class FrozenInference:
         for value in (dx, dy, dr):
             self._clear(value, recorder)
         self._projected_message_adjoint(graph, spec, self.second_map, types, x, y, coordinate, interval,
-                                        d_second, path_buffer, dx, dy, dr, recorder=recorder, owned_nodes=final_owned)
+                                        d_second, path_buffer, dx, dy, dr, recorder=recorder, owned_nodes=final_owned,
+                                        receiver_message=receiver_message)
         if feature_exchange is not None:
             if release_scratch:
                 # The circuit may reuse second as d_second. Neither aliases
@@ -1401,8 +1813,9 @@ class FrozenInference:
         angular_second = None
         if reduce_neighbors:
             angular_second = angular(1, dy)
-            launch(_project_first_harmonics, (triton.cdiv(edges, 128),), y, self.first_q, y_first, edges, degree,
-                   False, 128, WIDE=wide_offsets(y, y_first), recorder=recorder)
+            if not folded_first:
+                launch(_project_first_harmonics, (triton.cdiv(edges, 128),), y, self.first_q, y_first, edges, degree,
+                       False, 128, WIDE=wide_offsets(y, y_first), recorder=recorder)
         local_dx = dx[:receivers] if compact else dx
         target = (x[:receivers] if compact else x) if same_width else None
         d_a = self.first_map.apply(local_dx, types, adjoint=True, out=target, recorder=recorder,
@@ -1426,8 +1839,20 @@ class FrozenInference:
         source, target = graph._source, graph._receiver
         ptr, arcs = graph._pointer, graph._incidences
         if not edges:
+            self._c64_spec = None
+            self._c64_first = None
+            self._ordinary_receiver_specs = {}
+            self._ordinary_forward_specs = {}
             return None
         positions, cell = positions.contiguous(), cell.contiguous()
+        complete_local = self._complete_local(graph, stress, owned_mask, feature_exchange, recorder)
+        scope = self._auto_context(graph, recorder)
+        if scope is not None and scope.matches(graph, feature_exchange, stress, recorder):
+            complete_local = complete_local or scope.complete
+        prefix_first = self._auto_prefix_first(graph, feature_exchange, recorder)
+        first_circuit = self._first_basis if complete_local or prefix_first is not None else None
+        folded_first = first_circuit is not None
+        ordinary_readouts = self._ordinary_readouts if complete_local else None
         output = None
         if recorder is not None:
             output = source.new_empty(16+nodes*20+(36 if stress else 0), dtype=torch.uint8)
@@ -1447,10 +1872,28 @@ class FrozenInference:
             WIDE=wide_offsets(positions, vector, graph._lattice),
             num_warps=4, enable_fp_fusion=False, recorder=recorder)
         if recorder is None and flag.item():
+            self._c64_spec = None
+            self._c64_first = None
+            self._ordinary_receiver_specs = {}
+            self._ordinary_forward_specs = {}
             return None
+        message_spec = self._local_c64_message(graph, complete_local, recorder)
+        first_moments = self._local_c64_first(graph, complete_local, recorder, folded_first)
+        if prefix_first is not None:
+            first_moments = prefix_first
+        receiver_message = self._receiver_message_allowed(graph, complete_local, recorder)
+        if not receiver_message:
+            self._ordinary_receiver_specs = {}
+        shared_forward = self._shared_forward_allowed(graph, complete_local, recorder)
+        if not shared_forward:
+            self._ordinary_forward_specs = {}
 
         def angular(mode=0, gradient=None, accum=None):
             y = unit.new_empty(edges, hd) if mode == 0 else unit
+            if mode == 0 and complete_local and self._vector_angular is not None:
+                launch(self._vector_angular, (triton.cdiv(edges, 256),), unit, y, edges, 256,
+                       num_warps=4, enable_fp_fusion=True, recorder=recorder)
+                return y
             d = (torch.empty_like(unit) if mode else unit) if accum is None else accum
             kernel = (self.angular if accum is None else self.angular_add)["kernel"]
             launch(kernel, (triton.cdiv(edges, 256),), unit, unit if gradient is None else gradient,
@@ -1460,7 +1903,7 @@ class FrozenInference:
         y = angular()
         y_first = torch.empty_like(y)
         deferred_last = getattr(feature_exchange, "capacity_last_only", False)
-        if not deferred_last:
+        if not deferred_last and not folded_first:
             launch(_project_first_harmonics, (triton.cdiv(edges, 128),), y, self.first_q, y_first, edges, degree, False,
                    128, WIDE=wide_offsets(y, y_first), recorder=recorder)
         compact = self.compact_receivers_enabled(graph, feature_exchange)
@@ -1473,16 +1916,36 @@ class FrozenInference:
                  else y.new_empty(receiver_nodes, c*hd))
         reduce_neighbors = edges >= 16384
         first_table, first_species = self.first_table, self.species
-        if reduce_neighbors and len(graph._species) == 1:
+        private_stress = False
+        if not deferred_last and first_moments is None and first_table is None:
+            if (stress and self._first_factored and self._c64_first_page and not folded_first
+                    and recorder is None and owned_mask is None and feature_exchange is None
+                    and not compact and first_cache is None and cached_first is None):
+                from .frozen_first_stress import prepare_stress
+
+                first_moments = prepare_stress(self._c64_model_ref(), self.table, self._c64_first_specs,
+                    self._c64_first_odd, graph, page=self._c64_first_page, arena=self._first_arena)
+                private_stress = first_moments is not None
+            if (feature_exchange is not None and recorder is None and not folded_first
+                    and len(self.circuits) == 2):
+                from .frozen_first_exchange import prepare_exchange
+
+                first_moments = prepare_exchange(self, graph, receiver_nodes, feature_exchange)
+            if first_moments is None:
+                first_moments = self._bounded_first(graph, receiver_nodes)
+        if first_table is not None and reduce_neighbors and len(graph._species) == 1:
             # Both endpoints use the same radial gate in a one-element graph.
             element = self._element_indices[graph._species[0]]
             first_table = first_table[element, element]
             first_species = 1
         if not deferred_last and cached_first is None:
-            launch(_first_message, (active_nodes, triton.cdiv(c, 32), degree+1),
-                first_table, coordinate, interval, y_first, ptr, arcs, source, target, types,
-                first, c, hd, first_species, table.intervals, table.degree, degree, 32, reduce_neighbors,
-                WIDE=wide_offsets(first, first_table, y_first), num_warps=4, recorder=recorder)
+            if first_moments is not None:
+                first_moments.forward(coordinate, interval, y if folded_first else y_first, first)
+            else:
+                launch(_first_message, (active_nodes, triton.cdiv(c, 32), degree+1),
+                    first_table, coordinate, interval, y if folded_first else y_first, ptr, arcs, source, target, types,
+                    first, c, hd, first_species, table.intervals, table.degree, degree, 32, reduce_neighbors,
+                    WIDE=wide_offsets(first, first_table, y_first), num_warps=4, recorder=recorder)
             if compact and first_cache is not None:
                 first_cache(first)
         atomic = vector.new_empty(nodes) if output is None else output[16:16+nodes*8].view(torch.float64)
@@ -1494,10 +1957,15 @@ class FrozenInference:
         if len(self.circuits) == 2:
             d_first, dy, dr, angular_second = self._bilayer_adjoint(
                 graph, types, first, y, y_first, coordinate, interval, atomic, mask, reduce_neighbors,
-                angular, recorder, feature_exchange)
+                angular, recorder, feature_exchange, first_circuit=first_circuit, folded_first=folded_first,
+                ordinary_readouts=ordinary_readouts, message_spec=message_spec,
+                receiver_message=receiver_message, shared_forward=shared_forward)
         else:
             d_first, dy, dr = self._multilayer_adjoint(graph, types, first, y, coordinate, interval, atomic, mask,
-                                                      feature_exchange)
+                                                      feature_exchange, first_circuit=first_circuit,
+                                                      ordinary_readouts=ordinary_readouts,
+                                                      receiver_message=receiver_message,
+                                                      shared_forward=shared_forward)
             angular_second = angular(1, dy) if reduce_neighbors else None
         if d_first is None:
             d_radius = dr if reduce_neighbors else torch.zeros_like(coordinate)
@@ -1505,23 +1973,56 @@ class FrozenInference:
             if not reduce_neighbors:
                 angular_second = angular(1, dy)
         else:
-            dp, d_radius = y, dr if reduce_neighbors else coordinate
-            launch(_first_adjoint, (triton.cdiv(edges, 4),),
-                first_table, coordinate, interval, y_first, source, target, types, d_first, dp, d_radius,
-                edges, receiver_nodes, c, hd, first_species, table.intervals, table.degree, degree, triton.next_power_of_2(c), 4,
-                reduce_neighbors, compact, WIDE=wide_offsets(d_first, dp, first_table), num_warps=4, recorder=recorder)
-            dy_first = y_first
-            launch(_project_first_harmonics, (triton.cdiv(edges, 128),), dp, self.first_q, dy_first, edges, degree, True,
-                   128, WIDE=wide_offsets(dp, dy_first), recorder=recorder)
+            dp, d_radius = y_first if folded_first else y, dr if reduce_neighbors else coordinate
+            if first_moments is not None:
+                # A window visits an edge more than once. Keep its input
+                # coordinate and the independent small-edge radial VJP apart.
+                if not reduce_neighbors:
+                    d_radius = torch.zeros_like(coordinate)
+                if getattr(first_moments, "consume_first", False):
+                    # Both full-local adjoints above return out=first. This is
+                    # its last use. A checkpoint, owner prefix or recorder must
+                    # never donate a saved activation to an in-place transpose.
+                    if (not (private_stress or complete_local and folded_first and not stress)
+                            or compact or recorder is not None or first_cache is not None
+                            or cached_first is not None or d_first is not first):
+                        raise RuntimeError("The factored first adjoint requires a private final cotangent")
+                    # Stress still consumes the explicitly rotated first basis.
+                    # Its transpose below and the FP64 virial are unchanged.
+                    first_moments.adjoint(coordinate, interval, y if folded_first else y_first,
+                                          d_first, dp, d_radius, consume=True)
+                else:
+                    first_moments.adjoint(coordinate, interval, y if folded_first else y_first, d_first, dp, d_radius)
+                if (not reduce_neighbors and feature_exchange is not None and recorder is None
+                        and len(self.circuits) == 2):
+                    # The window's last reader is queued. Its independent
+                    # d_radius now takes the coordinate's place in the force tail.
+                    del coordinate
+            else:
+                launch(_first_adjoint, (triton.cdiv(edges, 4),),
+                    first_table, coordinate, interval, y if folded_first else y_first,
+                    source, target, types, d_first, dp, d_radius,
+                    edges, receiver_nodes, c, hd, first_species, table.intervals, table.degree, degree, triton.next_power_of_2(c), 4,
+                    reduce_neighbors, compact, WIDE=wide_offsets(d_first, dp, first_table), num_warps=4, recorder=recorder)
+            dy_first = dp if folded_first else y_first
+            if not folded_first:
+                launch(_project_first_harmonics, (triton.cdiv(edges, 128),), dp, self.first_q, dy_first, edges, degree, True,
+                       128, WIDE=wide_offsets(dp, dy_first), recorder=recorder)
             if reduce_neighbors:
                 angular_first = angular(1, dy_first, accum=angular_second)
             else:
                 angular_first = angular(1, dy_first)
                 angular_second = angular(1, dy)
         edge_grad = vector if reduce_neighbors and not stress else torch.empty_like(vector)
+        zargs, zoptions = self._zbl_arguments(graph, types, mask, self._physical_rows(graph, feature_exchange),
+                                              enabled=self._physical_terms(feature_exchange))
         launch(_edge_adjoint, (triton.cdiv(edges, 128),),
             vector, radius, d_radius, dr, angular_first, angular_second, interval, edge_grad,
-            edges, table.scale, 128, reduce_neighbors, WIDE=wide_offsets(vector, edge_grad), num_warps=4, recorder=recorder)
+            edges, table.scale, 128, reduce_neighbors, wide_offsets(vector, edge_grad), *zargs,
+            num_warps=4, recorder=recorder, **zoptions)
+        if self._ordinary_zbl is not None and self._physical_terms(feature_exchange):
+            self._ordinary_zbl.atomic_add(graph, radius, types, atomic,
+                owned_nodes=self._physical_rows(graph, feature_exchange), recorder=recorder)
         forces = (positions.new_empty(nodes, 3, dtype=torch.float32) if output is None
                   else output[16+nodes*8:16+nodes*20].view(torch.float32).view(nodes, 3))
         launch(_node_forces, (nodes, 3), ptr, arcs, edge_grad, forces, 128,
@@ -1530,8 +2031,14 @@ class FrozenInference:
         result = {"energy": energy, "atomic_energy": atomic, "forces": forces}
         blocks = triton.cdiv(edges, 512) if stress else 0
         partial = vector.new_empty(blocks, 9, dtype=torch.float64)
-        stress_tensor = (cell.new_empty(1, 3, 3, dtype=torch.float32) if output is None
-                         else output[16+nodes*20:].view(torch.float32))
+        if output is None:
+            stress_tensor = cell.new_empty(1, 3, 3, dtype=torch.float32)
+        elif stress:
+            stress_tensor = output[16+nodes*20:].view(torch.float32)
+        else:
+            # Use a bound, nonempty placeholder. An empty tail view would
+            # keep the recording frame alive as an unbound tensor argument.
+            stress_tensor = output[:4].view(torch.float32)
         if stress:
             launch(_virial, (blocks,), vector, edge_grad, partial, edges, 512,
                    WIDE=wide_offsets(vector, edge_grad, partial, block_rows=512), num_warps=4, recorder=recorder)
@@ -1561,7 +2068,7 @@ class FrozenInference:
 
     @torch.no_grad()
     def evaluate_device(self, graph, positions, cell, types, *, stress, owned_mask=None, feature_exchange=None):
-        """Submit the same ordinary launches and consume the outputs before the next call."""
+        """Submit ordinary launches and return independently owned frame outputs."""
         if owned_mask is not None:
             if (owned_mask.shape != (graph.num_atoms,) or owned_mask.device != positions.device
                     or owned_mask.requires_grad):
@@ -1574,27 +2081,53 @@ class FrozenInference:
             return self._evaluate_batched(graph, positions, cell, types, stress, host=False, owned_mask=owned_mask)
 
     def _evaluate_batched(self, graph, positions, cell, types, stress, *, host, owned_mask=None):
-        if (self._degree_workspaces or len(self.circuits) > 2 or self.first_map.uses_gemm(graph.num_atoms)
+        if not graph.num_bonds:
+            self._c64_spec = None
+            self._c64_first = None
+            self._ordinary_receiver_specs = {}
+            self._ordinary_forward_specs = {}
+            return None
+        complete_local = self._complete_local(graph, stress, owned_mask, None)
+        first_local = (self._general_first_moments and self._first_basis is not None
+                       and bool(graph._species) and self.table.degree in (3, 5, 7)
+                       and not torch.is_inference_mode_enabled()
+                       and not torch.is_autocast_enabled("cuda")
+                       and not torch.backends.cuda.matmul.allow_tf32)
+        local_ordinary = ((not self._c64_capacity_guard or self._auto_context(graph) is not None) and complete_local
+                          and graph.num_atoms >= 4096 and graph.num_bonds >= 16384
+                          and (first_local or self._general_receiver_message or self._shared_forward_enabled))
+        if (self.first_table is None or local_ordinary or self._degree_workspaces or len(self.circuits) > 2
+                or self.first_map.uses_gemm(graph.num_atoms)
                 or not native_launch_supported()):
             self._host_schedule = None
             result = self.evaluate(graph, positions, cell, types, stress=stress, owned_mask=owned_mask, host=host)
             if not host and result is not None:
                 torch.cuda.current_stream(positions.device).synchronize()
             return result
+        self._c64_spec = None
+        self._c64_first = None
+        self._ordinary_receiver_specs = {}
+        self._ordinary_forward_specs = {}
         positions, cell = positions.contiguous(), cell.contiguous()
         stream = torch.cuda.current_stream(positions.device)
         species = graph._species if graph.num_bonds >= 16384 and len(graph._species) == 1 else None
         key = (graph.num_atoms, graph.num_bonds, positions.dtype, cell.dtype, stream, stress, species,
-               None if owned_mask is None else (owned_mask.dtype, owned_mask.stride()))
+               None if owned_mask is None else (owned_mask.dtype, owned_mask.stride()),
+               self._complete_local(graph, stress, owned_mask, None))
         cached = self._host_schedule
+        output = None
         if cached is None or cached[0] != key:
             self._host_schedule = None
             del cached
             recorder = Launches()
             output = self.evaluate(graph, positions, cell, types, stress=stress, owned_mask=owned_mask, recorder=recorder)
-            cached = key, recorder.compile(), (*recorder.tensors, *recorder.kernels), output
+            cached = key, recorder.compile(), (*recorder.tensors, *recorder.kernels), output.numel()
             self._host_schedule = cached
-        _, sequence, _, output = cached
+        _, sequence, _, output_bytes = cached
+        # Output is a rebound launch argument. Give each returned frame its
+        # own storage instead of overwriting tensors retained by its caller.
+        if output is None:
+            output = torch.empty(output_bytes, device=positions.device, dtype=torch.uint8)
         buffers = self._launch_buffers(graph, positions, cell, types, output, owned_mask)
         if host:
             try:

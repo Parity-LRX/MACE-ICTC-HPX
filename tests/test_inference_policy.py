@@ -107,3 +107,29 @@ def test_full_graph_diagnostics_report_a_prepared_plan():
     assert info["actual_plan_ready"] is True
     assert info["actual_explicit_adjoint"] is True
     assert info["schedule"] == "full_graph"
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_graph_replacement_refreshes_species_budget_and_reference_energy(monkeypatch, wrapped):
+    import torch
+    from mace_ictc.hp.inference import PreparedInference
+    from mace_ictc.hp.rolling_inference import RollingCapacityInference
+
+    core = SimpleNamespace(_capacity_elements=3, offsets={1: 2., 8: -4., 79: 8.})
+    plan = PreparedInference.__new__(PreparedInference)
+    plan.device = torch.device("cpu")
+    plan.backend = SimpleNamespace(_capacity_backend=core) if wrapped else core
+
+    def install(self, graph, positions):
+        self.graph = graph
+        return self
+
+    monkeypatch.setattr(RollingCapacityInference, "with_graph", install)
+    for numbers, species, offset in (([1, 8, 79, 8], (1, 8, 79), 2.),
+                                     ([79, 79], (79,), 16.),
+                                     ([8, 1, 8], (1, 8), -6.)):
+        graph = SimpleNamespace(_numbers=torch.tensor(numbers), _species=species)
+        assert plan.with_graph(graph, None) is plan
+        assert core._capacity_elements == len(species)
+        assert plan._energy_offset.dtype == torch.float64
+        assert plan._energy_offset.item() == offset

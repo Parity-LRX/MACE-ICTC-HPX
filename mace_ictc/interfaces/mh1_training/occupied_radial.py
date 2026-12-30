@@ -124,6 +124,18 @@ class _FixedBasis:
                 tuple(values[:, i, -1:].contiguous() for i in range(3)))
 
 
+def _local_coordinates(distances, grid):
+    """Use the original span, then compute x = 2s*((r-lo)-(span+.5)/s).
+
+    This equals 2*((r-lo)*s-span)-1 in real arithmetic. Subtracting near
+    the cell center avoids amplifying FP32 global scaling error by s.
+    """
+    _, span = polynomial.coordinates(distances.detach(), grid)
+    width = distances.new_full((), -1. / grid.scale)
+    displacement = torch.addcmul(distances - grid.lower, span.to(distances) + .5, width)
+    return torch.where(span >= 0, displacement * (2 * grid.scale), -1.), span
+
+
 class OccupiedRadialGrid:
     """Graph pair metadata; interval occupancy is resolved for each forward."""
 
@@ -133,7 +145,8 @@ class OccupiedRadialGrid:
         self.fused = fused
         self.lower, self.cutoff, self.intervals = lower, float(model.native.r_max), intervals
         self.scale = intervals / (self.cutoff - lower)
-        self.ptr, self.order = topology(dst, species.numel())
+        self._node_inputs = species, src, dst
+        self._configure_nodes()
         elements = len(model.native.atomic_numbers)
         self.pairs, pair = (species[src] * elements + species[dst]).unique(
             sorted=True, return_inverse=True)
@@ -144,11 +157,29 @@ class OccupiedRadialGrid:
         self.fixed = (old if old is not None and old.signature == signature and old.cache_bytes == basis_cache_bytes
                       else _FixedBasis(model, intervals, lower, basis_cache_bytes))
 
+    def _configure_nodes(self):
+        # Relabel nodes bijectively, retaining edge order within each CSR
+        # row. A graph change constructs a new grid with its own labels.
+        species, src, dst = self._node_inputs
+        self.node_order = None
+        if self.model.training_config.training_execution == "auto":
+            permutation = species.argsort(stable=True)
+            inverse = torch.empty_like(permutation).scatter_(
+                0, permutation, torch.arange(species.numel(), device=species.device))
+            src, dst = inverse.index_select(0, src), inverse.index_select(0, dst)
+            self.node_order = permutation, inverse, src, dst
+        self.ptr, self.order = topology(dst, species.numel())
+
     def for_distances(self, distances):
+        if (self.node_order is not None) != (self.model.training_config.training_execution == "auto"):
+            self._configure_nodes()
         # Reloading a checkpoint may update fixed radial buffers in place.
         if self.fixed.signature != _basis_signature(self.model, self.intervals, self.lower):
             self.fixed = _FixedBasis(self.model, self.intervals, self.lower, self.fixed.cache_bytes)
-        coordinate, span = polynomial.coordinates(distances, self)
+        if distances.dtype == torch.float32 and self.model.training_config.training_execution == "auto":
+            coordinate, span = _local_coordinates(distances, self)
+        else:
+            coordinate, span = polynomial.coordinates(distances, self)
         with torch.no_grad():
             cells = torch.where(span >= 0, self.pair.long() * self.intervals + span.long(), -1)
             unique, inverse = cells.unique(sorted=True, return_inverse=True)
@@ -169,6 +200,7 @@ class OccupiedRadialGrid:
 
 class _OccupiedView:
     def __init__(self, grid, coordinate, index, cells, knots, gather, left, right, basis, envelope):
+        self.node_order = grid.node_order
         self.lower, self.cutoff, self.intervals, self.scale = grid.lower, grid.cutoff, grid.intervals, grid.scale
         self.ptr, self.order = grid.ptr, grid.order
         self.pair_count = grid.pair_count
@@ -184,11 +216,11 @@ class _OccupiedView:
             self.lower_cells = torch.full_like(knots, -1).index_copy_(0, self.lower_nodes, rows)
             self.upper_cells = torch.full_like(knots, -1).index_copy_(0, self.upper_nodes, rows)
 
-    def product_coefficients(self, jet, *, constant=False):
+    def product_coefficients(self, jet, *, constant=False, adjacent=None):
         from .hermite_jets import ProductCoefficients
 
         return ProductCoefficients.apply(*jet, *self.envelope, self.lower_nodes, self.upper_nodes,
-                                         self.lower_cells, self.upper_cells, self.inverse, constant)
+                                         self.lower_cells, self.upper_cells, self.inverse, constant, adjacent)
 
     def coefficients(self, jet):
         values = []

@@ -18,17 +18,35 @@ def _blocks(paths, weights, plan):
         yield flat[start:start + width].view(nodes * magnetic, weight.size(1))
 
 
-def _components(values, weights):
+def _components(values, weights, plan=None):
     offset = 0
     for degree, weight in enumerate(weights):
         channels, magnetic = weight.size(0), 2 * degree + 1
         width = channels * magnetic
-        block = values[:, offset:offset + width].reshape(values.size(0), channels, magnetic)
-        yield block.transpose(-2, -1).reshape(values.size(0) * magnetic, channels)
+        selected = values[:, offset:offset + width]
+        if plan and plan.get("components"):
+            start = offset*values.size(0)
+            yield values.reshape(-1)[start:start+width*values.size(0)].view(-1,channels)
+        else:
+            block = selected.reshape(values.size(0), channels, magnetic)
+            yield block.transpose(-2, -1).reshape(values.size(0) * magnetic, channels)
         offset += width
 
 
 def project(paths, weights, plan):
+    if plan.get("components"):
+        if torch.is_grad_enabled():
+            blocks = tuple(F.linear(block, weight).flatten()
+                           for block, weight in zip(_blocks(paths, weights, plan), weights))
+            return torch.cat(blocks).reshape(paths.size(0), -1)
+        out = paths.new_empty(paths.size(0), sum((2*i+1)*w.size(0) for i,w in enumerate(weights)))
+        for x,w,y in zip(_blocks(paths,weights,plan), weights, _components(out,weights,plan)):
+            torch.mm(x,w.T,out=y)
+        return out
+    if plan.get("accelerated_training") and paths.is_cuda and paths.size(0) >= 8192 and not torch.is_grad_enabled():
+        blocks = tuple(F.linear(block, weight)
+                       for block, weight in zip(_blocks(paths, weights, plan), weights))
+        return _join_projected(blocks, weights, paths.size(0))
     outputs = []
     for degree, (block, weight) in enumerate(zip(_blocks(paths, weights, plan), weights)):
         magnetic = 2 * degree + 1
@@ -39,7 +57,7 @@ def project(paths, weights, plan):
 
 def transpose(grad, weights, plan):
     result = grad.new_empty(grad.size(0), plan["odim"])
-    for component, weight, target in zip(_components(grad, weights), weights, _blocks(result, weights, plan)):
+    for component, weight, target in zip(_components(grad, weights, plan), weights, _blocks(result, weights, plan)):
         torch.mm(component, weight, out=target)
     return result
 
@@ -48,7 +66,7 @@ def _weight_grads(paths, grad, weights, plan, needed):
     if not any(needed):
         return (None,) * len(weights)
     return tuple(component.T @ block if need else None for component, block, need in
-                 zip(_components(grad, weights), _blocks(paths, weights, plan), needed))
+                 zip(_components(grad, weights, plan), _blocks(paths, weights, plan), needed))
 
 
 def _tiled_projection(x, y, r, interval, table, src, dst, ptr, arcs, weights, spec, *,
@@ -112,8 +130,21 @@ def _join_projected(blocks, weights, nodes):
     return output
 
 
-def linear_up_packed(x, layer):
+class _JoinDegrees(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, *blocks):
+        ctx.sizes = tuple(x.size(1) for x in blocks)
+        return torch.cat(blocks, dim=1)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad.split(ctx.sizes, dim=1)
+
+
+def linear_up_packed(x, layer, *, accelerated=False):
     """Apply live per-degree matrices directly into the TP's native layout."""
+    if accelerated:
+        return _linear_up_split(x, layer)
     nodes, offset = x.size(0), 0
     blocks = []
     for degree, adapter in enumerate(layer.adapters.values()):
@@ -124,6 +155,20 @@ def linear_up_packed(x, layer):
         blocks.append(adapter(flat).reshape(nodes, width))
         offset += width
     return torch.cat(blocks, dim=-1)
+
+
+def _linear_up_split(x, layer):
+    nodes = x.size(0)
+    blocks = []
+    widths = tuple((2*i+1)*layer.channels for i in range(len(layer.adapters)))
+    selected = x if x.size(1) == sum(widths) else x[:, :sum(widths)]
+    for degree, (adapter, block) in enumerate(zip(layer.adapters.values(), selected.split(widths, dim=1))):
+        channels, magnetic = layer.channels, 2 * degree + 1
+        width = channels * magnetic
+        features = block.reshape(nodes, channels, magnetic).transpose(1, 2)
+        flat = features.reshape(nodes*magnetic, channels)
+        blocks.append(adapter(flat).reshape(nodes, width))
+    return _JoinDegrees.apply(*blocks)
 
 
 def _tiled_parameters(x, y, r, interval, table, src, dst, grad, original, tx, ty, tr, weights, spec):
@@ -187,6 +232,15 @@ class ProjectMessage(torch.autograd.Function):
         paths, *weights = ctx.saved_tensors
         needed = required_gradients((paths, *weights), (ctx.needs_input_grad[0], *ctx.needs_input_grad[2:]))
         dx = None
+        if (ctx.plan.get("accelerated_training") and paths.is_cuda and paths.size(0) >= 8192 and not torch.is_grad_enabled()
+                and needed[0] and any(needed[1:])):
+            dx = grad.new_empty(grad.size(0), ctx.plan["odim"])
+            dw = []
+            for values, weight, x, target, need in zip(_components(grad, weights, ctx.plan), weights,
+                    _blocks(paths, weights, ctx.plan), _blocks(dx, weights, ctx.plan), needed[1:]):
+                torch.mm(values, weight, out=target)
+                dw.append(values.T @ x if need else None)
+            return dx, None, *dw
         if needed[0]:
             dx = (_Transpose.apply(grad, ctx.plan, *weights) if torch.is_grad_enabled()
                   else transpose(grad, weights, ctx.plan))
@@ -216,7 +270,7 @@ class ProjectJointMessage(torch.autograd.Function):
         message_needs, weight_needs = needs[:3], needs[3:]
         higher = torch.is_grad_enabled()
         state = ctx.joint_state
-        tangents = state.pop(torch._C._current_graph_task_id(), None)
+        tangents = joint_message._take_mixed(state)
         if tangents is not None:
             if higher:
                 raise RuntimeError("Periodic message interpolation supports second derivatives")

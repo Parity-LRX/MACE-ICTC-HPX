@@ -132,8 +132,15 @@ def ordinary_page_cache_metadata(backend, *, defer_first_readout, release_scratc
     schedule/environment settings must stay fixed for this plan's lifetime.
     Neither ``_compact_specs`` nor any model preparation is called.
     """
-    if (getattr(backend, "kind", None) != "ordinary" or getattr(backend, "depth", None) != 2
-            or defer_first_readout is not True):
+    if defer_first_readout is not True:
+        return None
+    shapes = ordinary_d2_shapes(backend, release_scratch=release_scratch)
+    return None if shapes is None else dict(schema=_SCHEMA, **shapes)
+
+
+def ordinary_d2_shapes(backend, *, release_scratch=None):
+    """Inspect the frozen operators only. Callers own schedule-specific lifetimes."""
+    if getattr(backend, "kind", None) != "ordinary" or getattr(backend, "depth", None) != 2:
         return None
     if release_scratch is None:
         release_scratch = os.environ.get("ICTC_HP_RELEASE_ADJOINT_SCRATCH", "1") == "1"
@@ -194,7 +201,7 @@ def ordinary_page_cache_metadata(backend, *, defer_first_readout, release_scratc
                         or compact_workspace.width != path_width
                         or layout(compact_workspace.parts) != layout(workspace.parts)):
                     return None
-        return dict(schema=_SCHEMA, channels=c, edge_degree=degree,
+        return dict(channels=c, edge_degree=degree,
                     first_message_width=first_width, first_state_width=first["input_size"],
                     field_width=first["output_size"], second_message_width=second["output_size"],
                     path_width=path_width, first_map=first, second_map=second,

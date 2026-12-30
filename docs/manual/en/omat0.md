@@ -2,15 +2,15 @@
 
 English · [简体中文](../omat0.md) · [Manual](README.md) · [LAMMPS options](lammps.md)
 
-This chapter covers the complete **MACE-OMat-0** workflow: inspect a native model, fine-tune its original parameters with HPX half bonds and live radial tables, save the updated weights, prepare frozen HPX inference, and deploy through `mff/torch/kk native_periodic`.
+This chapter covers the complete **MACE-OMat-0** workflow: inspect a native model, fine-tune its original parameters through HPX half bonds and save them, prepare frozen HPX inference, and deploy through `mff/torch/kk native_periodic`.
 
 For a complete single cell, start frozen inference with [`prepare_inference` / `mff-infer`](inference.md) and `model_kind="omat"`. One tile reuses the original OMat fast path. For two-layer models, larger pages retain complete two-hop geometry while updating owners and one-hop neighbors in layer one, then owners in layer two. `mff-omat-infer` also defaults to auto and retains its dedicated radial and inner workspace controls. The model-level `load_omat` / `prepare_omat_inference` interfaces below remain available.
 
-## 1. Execution paths
+## 1. Two execution paths
 
 | Task | Current public entry point | Parameters and energy |
 |---|---|---|
-| HPX energy/force fine-tuning | `OMatTrainHP` + `prepare_training_graph` | Canonical parameters, live radial compression, half bonds, joint mixed adjoints and FP64 energy |
+| HPX energy/force fine-tuning | `OMatTrainHP` + `prepare_training_graph` | Canonical parameters, direct half bonds, joint mixed adjoints and FP64 energy |
 | Native reference | `foundation_forward_fp64` | Native MACE autograd and FP64 energy reductions |
 | Frozen Python inference | `load_omat` + `prepare_omat_inference` | Dedicated HPX half-bonds retaining E0, Agnesi, both density functions and ZBL |
 | NPZ graph inference | `mff-omat-infer` | Fixed weights and a supplied dynamic graph; the CLI loads FP32 geometry |
@@ -69,7 +69,7 @@ configuration = config_from_atoms(atoms, head_name=head)
 data = AtomicData.from_config(
     configuration, z_table=table, cutoff=float(native.r_max), heads=list(native.heads),
 )
-mace_batch = torch_geometric.batch.Batch.from_data_list([data]).to('cuda').to_dict()
+mace_batch = torch_geometric.batch.Batch.from_data_list([data]).to_dict()
 ```
 
 `node_attrs` columns follow the complete checkpoint element table. Keep those indices even when a structure uses only a subset. `edge_index` contains reciprocal directed neighbors; `shifts` are Cartesian translations and `unit_shifts` are integer lattice translations. Training uses FP32 features and matching FP32 geometry.
@@ -82,11 +82,21 @@ The adapter constructs the ICTC core and validates its parameter permutation/sca
 
 ```python
 from dataclasses import asdict
+from torch.utils.data import DataLoader
 from mace_ictc.hp import OMatTrainHP, OMatTrainingConfig
 
+energy_buffers = {name: value.detach().double().clone() for name, value in {
+    'atomic_energies': native.atomic_energies_fn.atomic_energies,
+    'scale': native.scale_shift.scale, 'shift': native.scale_shift.shift}.items()}
 training_model = OMatTrainHP(native, config=OMatTrainingConfig()).cuda().float().train()
 print(training_model.check_training())
 native = training_model.native
+native.atomic_energies_fn.atomic_energies = energy_buffers['atomic_energies'].cuda()
+native.scale_shift.scale = energy_buffers['scale'].cuda()
+native.scale_shift.shift = energy_buffers['shift'].cuda()
+dataset = training_model.prepare_dataset([data])  # Pair each CPU AtomicData record once.
+loader = DataLoader(dataset, batch_size=1, collate_fn=dataset.collate_fn)
+mace_batch = next(iter(loader))  # CPU geometry/labels plus preprocessed half bonds.
 prepared = training_model.prepare_training_graph(mace_batch)
 trainable_names = [name for name, p in native.named_parameters() if p.requires_grad]
 parameters = [p for p in native.parameters() if p.requires_grad]
@@ -106,7 +116,7 @@ for step in range(2):
     optimizer.step()
 ```
 
-`training=True` retains force-loss mixed derivatives; keep forces attached. Periodic displacements are subtracted in FP64 before conversion to FP32 features. Stored neural parameters, node features and message contractions are FP32. The default live radial/density path constructs differentiable coefficients in FP64 from the current weights on every forward, then stores the projected coefficients in FP32 for the message kernels. Energy readouts and layer/atom/graph reductions use FP64, including E0 and ZBL. A bond below the configured `min_bond_A` sends the complete call through the original direct radial formulas. Execution remains dynamic with inference mode, autocast, TF32 and BF16 compensation disabled.
+`training=True` retains force-loss mixed derivatives; keep forces attached. Periodic displacements are subtracted in FP64 before conversion to FP32 features. Node, message, radial and density operations use FP32. Energy readouts and layer/atom/graph reductions use FP64; ZBL half-bond values are promoted before endpoint sums. Execution remains dynamic with inference mode, autocast, TF32 and BF16 compensation disabled.
 
 The optimizer updates only `training_model.native` canonical parameters. Total-energy targets include checkpoint E0, scale/shift and ZBL; do not add E0 twice. Freeze selected canonical parameters as needed and retain the actual `trainable_names`. Two steps, the learning rate and loss weights demonstrate the interface; production training needs splits, appropriate batches and independent accuracy evaluation.
 
@@ -130,31 +140,51 @@ Stress is off by default. `compute_force=False, compute_stress=True` evaluates t
 
 ### Dataset topology preparation
 
-For a fixed dataset, validate each structure's reciprocal neighbors during CPU data preparation and retain host half-bond snapshots containing no weights or coordinates. Training still builds the current batch's device CSR, without repeating full directed-edge CPU pairing on every step.
+`prepare_dataset` defaults to `topology_schedule='preprocessed'`. It snapshots fixed structures and labels on the CPU, validates reciprocal neighbors once per structure, and retains half bonds. Collation combines these snapshots without assembling or uploading complete directed edges and without repeating the GPU-to-CPU pairing and sorting on every microbatch. Device CSR and species rows are still built for the current microbatch.
 
 ```python
-from mace_ictc.hp import OMatTrainingTopology
-
-topology = OMatTrainingTopology.from_mace(mace_batch, native.atomic_numbers)
-prepared = training_model.prepare_training_graph(mace_batch, topology=topology)
+dataset = training_model.prepare_dataset(atomic_data_records)  # CPU AtomicData objects or dictionaries.
+loader = DataLoader(dataset, batch_size=16, shuffle=True, num_workers=0,
+                    collate_fn=dataset.collate_fn)
+prepared = None
+for mace_batch in loader:
+    prepared = (training_model.prepare_training_graph(mace_batch) if prepared is None
+                else prepared.with_graph(mace_batch))
+    prediction = prepared(training=True, compute_force=True)
+    target_energy = mace_batch['energy'].to(prediction['energy'])
+    target_forces = mace_batch['forces'].to(prediction['forces'])
+    # Form the loss using the existing training recipe, then prepared.backward_loss(loss).
 ```
 
-Store individual `AtomicData` records with their topology snapshots and combine them in collation. This collator keeps CPU data; `prepare_training_graph` performs device transfers.
+Use `torch.utils.data.DataLoader` to preserve this `collate_fn`. The batch's `omat_topology` is consumed automatically by `prepare_training_graph`, `with_graph` and `training_model(mace_batch)`; no per-batch `topology=` argument is needed. Geometry and labels remain on the CPU until the plan and loss code transfer their respective tensors. Do not call `.to('cuda')` on the entire batch dictionary. Energies, forces, stresses and weights follow MACE's batching conventions, with no E0 subtraction from total energies. `prepared.diagnostics()['topology_route']` reports the actual route.
+
+To retain the preceding complete-directed-graph route:
 
 ```python
-def collate_omat(records):
-    data_list, topologies = zip(*records)
-    batch = torch_geometric.batch.Batch.from_data_list(list(data_list)).to_dict()
-    topology = OMatTrainingTopology.batch(topologies)
-    return batch, topology
+training_model.configure_training(topology_schedule='directed')
+dataset = training_model.prepare_dataset(atomic_data_records)
+loader = DataLoader(dataset, batch_size=16, collate_fn=dataset.collate_fn)
 ```
 
-Build single-structure snapshots with `OMatTrainingTopology.from_mace(atomic_data.to_dict(), atomic_numbers_cpu)`. Rebuild when neighbors, atom order or species change. The explicit `topology=` snapshot is authoritative, so the batch's directed edges are not paired again. Radial values and gates still use current coordinates and current weights on every forward.
+`OMatTrainingDataset` and the top-level `collate_omat_training` are also exported by `mace_ictc.hp`. The dataset keeps independent CPU snapshots: modifying source data or tensors returned by indexing does not alter its stored samples. Rebuild the dataset and loader after changing structures, neighbors, periodic images, species, atom order, cutoff or labels. The cache uses host memory; `num_workers=0` avoids worker-copy overhead. Existing workers do not automatically receive a dataset rebuilt in the parent process.
+
+Existing custom raw directed batches remain supported and report `directed`. Switch their data preparation to the default dataset entry above to remove the directed-edge collation and transfer cost. Manual `OMatTrainingTopology.from_mace` and explicit `topology=` remain available; conflicting explicit and embedded snapshots are rejected. Radial values and gates still use current coordinates and current weights on every forward.
+
+The command-line training example is [`examples/omat_training.py`](../../../examples/omat_training.py):
+
+```sh
+python examples/omat_training.py --checkpoint /models/mace-omat-0-medium.model \
+    --data /data/train.extxyz --output /models/omat-training.pt --batch-size 16
+```
+
+It defaults to preprocessed half bonds; `--topology-schedule directed` restores the preceding input route. It demonstrates complete energy/force loss updates and training-state saving, reading `REF_energy` and `REF_forces` from extxyz, with CLI overrides for both keys. Production scripts retain their own E0, splits, microbatch accumulation, optimizer and learning-rate recipe.
 
 ### Default schedules and overrides
 
 | `OMatTrainingConfig` | Default | Purpose |
 |---|---|---|
+| `topology_schedule` | `preprocessed` | `prepare_dataset` validates half bonds once per structure; `directed` retains complete reciprocal input edges |
+| `training_execution` | `auto` | Current training fusions and schedules; `legacy` restores the preceding node, species-reduction and radial-cache implementation |
 | `edge_chunk_size` | `65536` | Half bonds per edge page; no atom-count switch |
 | `cache_gates` | `True` | Gates retained only in the current autograd graph |
 | `joint_mixed` | `True` | Joint mixed adjoint when applicable; complete adjoints for other derivatives |
@@ -171,7 +201,13 @@ Build single-structure snapshots with `OMatTrainingTopology.from_mace(atomic_dat
 | `radial_projection_schedule` | `bounded` | Only for `projected`: paged FP64 coefficient projection and analytic pullback; `full` retains the full FP64 projection control |
 | `radial_projection_chunk_bytes` | `256<<20` | Paged wide FP64 scratch budget for `projected` only, excluding output coefficients and narrow hidden state |
 
-Every layer defaults to projected radial/density compression, occupied-cell storage, bounded projection and the fixed-basis cache. Learned coefficients are rebuilt each forward. Reprepare the graph after switching to direct half-bond messages:
+Every layer defaults to projected radial/density compression, occupied-cell storage, bounded projection and the fixed-basis cache. Learned coefficients are rebuilt each forward.
+
+Automatic training uses a contiguous component layout for compatible two-layer networks and fuses the first and mixed pullbacks of density scaling. The first layer can compose live linear maps on occupied, ordered species-pair/interval rows within a 64 MiB table bound; other cases retain the generic messages. Devices with supported native FP64 matrix instructions can write the FP64 projection directly to FP32 output and retain FP64 parameter-gradient accumulation. Other devices and smaller scratch budgets use the preceding bounded FP64 projection. Original radial functions, quintic interpolation, the full element bank and canonical parameters are retained.
+
+Fixed-basis data can be reused across training graphs. When all fixed Agnesi means and radial knots, including address metadata, fit within `radial_basis_cache_bytes`, direct indexing covers arbitrary combinations from the checkpoint's complete element vocabulary. Smaller budgets retain the occupied-knot LRU cache. Learnable radial parameters and changed basis state invalidate the affected cache. Radial-network, channel and SC weights remain live at each step. Set `training_execution='legacy'` to restore the preceding training implementation without changing inference or paging options.
+
+Reprepare the graph after switching to direct half-bond messages:
 
 ```python
 training_model.configure_training(
@@ -204,7 +240,7 @@ These per-graph options also exist in `OMatTrainingConfig` and survive `prepared
 
 OMat's Agnesi transform depends on species only through the mean covalent radius. When those radii are fixed, exactly equal FP64 means share graph/knot metadata; there is no rounding or tolerance grouping. Learned coefficients are still rebuilt every forward. Native/execution parameter registration and gradient flags disable mean aliasing for learnable radii, whose individual canonical derivatives differ. Fixed-buffer version changes rebuild the layout. Set `radial_pair_sharing=False` in the config or graph preparation call for an ordered-pair control. ZBL, node features and canonical element weights retain their original species indices.
 
-The `reciprocal_shift_atol_A=1e-6` check compares Cartesian shifts against integer images/cells within rounding tolerance; it does not filter structures. Use `foundation_forward_fp64(native, dict(mace_batch), training=True, compute_force=True)` for a native reference.
+The `reciprocal_shift_atol_A=1e-6` check compares Cartesian shifts against integer images/cells within rounding tolerance; it does not filter structures. A native reference needs complete directed edges: construct `directed_reference = torch_geometric.batch.Batch.from_data_list([data]).to('cuda').to_dict()` separately, then call `foundation_forward_fp64(native, directed_reference, training=True, compute_force=True)`.
 
 ## 5. Save and resume training state
 
@@ -228,6 +264,10 @@ restored_training = OMatTrainHP(
     saved['base_checkpoint'], config=OMatTrainingConfig(**saved['training_config']),
 ).cuda().float().train()
 restored = restored_training.native
+for module_name, field in [('atomic_energies_fn', 'atomic_energies'),
+                           ('scale_shift', 'scale'), ('scale_shift', 'shift')]:
+    setattr(getattr(restored, module_name), field,
+            saved['native_state_dict'][f'{module_name}.{field}'].to(device='cuda'))
 restored.load_state_dict(saved['native_state_dict'], strict=True)
 assert list(restored.heads) == [saved['head']]
 assert restored.atomic_numbers.tolist() == saved['atomic_numbers']
@@ -235,12 +275,14 @@ selected = set(saved['trainable_names'])
 for name, parameter in restored.named_parameters():
     parameter.requires_grad_(name in selected)
 restored_parameters = [p for p in restored.parameters() if p.requires_grad]
-restored_optimizer = torch.optim.AdamW(restored_parameters, lr=1e-5)
+optimizer_type = {'torch.optim.Adam': torch.optim.Adam, 'torch.optim.AdamW': torch.optim.AdamW}[
+    saved.get('optimizer_class', 'torch.optim.AdamW')]
+restored_optimizer = optimizer_type(restored_parameters, **saved.get('optimizer_kwargs', {'lr': 1e-5}))
 restored_optimizer.load_state_dict(saved['optimizer_state_dict'])
 restored_prepared = restored_training.prepare_training_graph(mace_batch)
 ```
 
-Resume HPX with `restored_prepared`; the parameter map is reconstructed from the base architecture. Save scheduler, EMA, sampling and gradient-accumulation state when used. Keep the base `.model` with recovery files; the recovery dictionary is not a LAMMPS potential.
+Resume HPX with `restored_prepared`; the parameter map is reconstructed from the base architecture. Rebuild the dataset and loader using the saved `topology_schedule`, particularly when restoring a `directed` configuration after a preprocessed example. Save scheduler, EMA, sampling and gradient-accumulation state when used. Keep the base `.model` with recovery files; the recovery dictionary is not a LAMMPS potential.
 
 ## 6. Save complete native deployment weights
 
@@ -297,11 +339,13 @@ Positions/cells may be matching CUDA FP32 or FP64. FP64 coordinates are subtract
 | `intervals` | `256` | Radial intervals |
 | `degree` | `7` | Radial polynomial degree |
 | `page_edges` | `None` | Chosen from message widths/device budget, without a fixed atom-count switch |
-| `node_page` | `8192` | Node-stage page size |
+| `node_page` | `None` | 32,768 rows for eligible complete-local plans; 8,192 for owner pages and original schedules; explicit positive integers override |
 | `bounded_workspace` | `True` | Bound frozen force message/node intermediates |
 | `moment_edge_schedule` | `indexed` | Incident half-bond indices or full scans per node page |
 
 Auto considers expanded gate tables, then narrow radial-hidden tables, then original networks. Explicit `table/hidden` override automatic selection, not total-process memory. The budget covers coefficients, not all allocations. Agnesi pairs share tables only under exact FP64 fitted-mean equality; other element weights and ZBL remain distinct.
+
+The first message accepts arbitrary combinations from the checkpoint's element vocabulary. One to three active species retain their specialized path. Larger combinations select bounded sender windows or the original message using actual receiver rows, half bonds, channel widths and gate caching, without a species-count threshold. Agnesi retains its dependence on both endpoint species, and receiver selection stays before the learned density normalization. Temporary pages borrow the original moment or gate allocation instead of expanding into graph-wide workspace as species counts grow. Set `HPX_OMAT_FIRST_WINDOWS=0` to restore the original first-layer schedule; `HPX_OMAT_FIRST_WORKSPACE_BYTES` can reduce the new workspace. `HPX_OMAT_FIRST_BOND_PAGES=1` explicitly requests half-bond pages that reuse gate storage and is disabled by default. The `first_message` diagnostic reports `window`, `legacy`, `moments` or `bond_pages`; `first_moment_window` and `first_bond_page` provide their workspace and budget.
 
 ```python
 plan = prepare_omat_inference(
@@ -312,6 +356,14 @@ plan = prepare_omat_inference(
 ```
 
 `diagnostics()` reports route, coefficient bytes, retained elements, workspaces and arithmetic. `mode='live'` selects original radial evaluation. Short-bond fallback retains structures and physical cutoff.
+
+Eligible complete-local plans enable frozen node, first-projection, second-message, interlayer-bridge and readout fusion by default. `auto` and `speed` share these kernels. Narrow-table and original-radial paths can also use frozen node fusion. Within the existing temporary-byte allowance, multi-element windows group a preferred eight sender species and reduce receiver rows accordingly. Set `HPX_OMAT_FIRST_SENDER_SPAN=0` to restore the original window shape. Real ownership pages, halos and communications keep their original node pages, budgets and execution order.
+
+Complete-local C128 plans using projected radial tables fold receiver-species maps into first-layer windows when one window covers every sender species and degree-wise nodes and terminal fusion are available. On SM80, compatible seeded terminal fusion with retained forward fields also visits receivers in stable species order, writing outputs at their original node indices. The folded constants and row indices count against both the original first-window and terminal-residency budgets. `HPX_OMAT_WINDOW_FOLD=0` and `HPX_OMAT_RECEIVER_ORDER=0` disable these independently; restoring the original sender span alone does not necessarily disable either. Larger combinations outside these conditions retain bounded windows, narrow tables or direct radial evaluation. The `window_fold` and `receiver_order` diagnostics report installed behavior, and `first_moment_window` describes the currently installed window. A temporary short-bond fallback does not rewrite this plan information.
+
+Set `HPX_PRETRAINED_FUSION=0` to disable automatic fusion defaults while retaining explicit low-level settings. `HPX_OMAT_NODE_PAGE` affects only complete-local default rows; an explicit Python `node_page` takes precedence. Rebind after neighbor or element changes. Automatically selected complete-local rows do not carry over to later owner pages. Preparation snapshots settings per plan, without changing the process environment or training paths. The unified Python entry point reports installed node operators and the bridge in `diagnostics()['frozen_fusion']`.
+
+Requesting stress, `owned_mask` or `feature_exchange` on a prepared plan restores its original schedule. Rebinding a qualified complete-local graph with `with_graph` allows automatic fusion again.
 
 ## 9. NPZ inference CLI
 

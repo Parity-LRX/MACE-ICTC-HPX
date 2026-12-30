@@ -99,6 +99,87 @@ class PeriodicGraph:
         return graph
 
     @classmethod
+    @torch.no_grad()
+    def from_training_directed(cls, atomic_numbers, batch, edge_src, edge_dst, edge_shifts, *, device):
+        """Validate and pair ordinary training edges on CUDA when the key fits.
+
+        Pairs are sorted exactly as in from_directed. Rebuild this immutable
+        snapshot whenever connectivity, species, batch or shifts change.
+        """
+        return cls._pair_training_directed(atomic_numbers, batch, edge_src, edge_dst, edge_shifts,
+                                           device=device)
+
+    @classmethod
+    @torch.no_grad()
+    def _pair_training_directed(cls, atomic_numbers, batch, edge_src, edge_dst, edge_shifts, *, device,
+                                frame_builder=None):
+        """Offer validated single-cell half bonds to the current training frame only."""
+        args = atomic_numbers, batch, edge_src, edge_dst, edge_shifts
+
+        def host():
+            return cls.from_directed(*args, device=device)
+
+        integers = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+        if (device is None or torch.device(device).type != "cuda" or torch.is_inference_mode_enabled()
+                or not all(torch.is_tensor(v) and v.layout == torch.strided for v in args)
+                or not all(v.dtype in integers for v in args[:4])
+                or edge_shifts.dtype not in integers + (torch.float16, torch.float32, torch.float64)
+                or atomic_numbers.ndim != 1 or not atomic_numbers.numel() or batch.shape != atomic_numbers.shape
+                or edge_src.ndim != 1 or edge_src.numel() < 4096 or edge_src.numel() % 2
+                or edge_dst.shape != edge_src.shape or edge_shifts.shape != (edge_src.numel(), 3)):
+            return host()
+
+        n = atomic_numbers.numel()
+        # Pair ID, three biased signed shifts and one orientation bit fit
+        # a non-negative int64. Out-of-range shifts use the reference path.
+        bits = min(10, (62 - 2*(n-1).bit_length()) // 3)
+        if bits < 2:
+            return host()
+        bias = 1 << (bits - 1)
+        numbers, groups, src, dst = (v.detach().to(device=device, dtype=torch.long, non_blocking=True)
+                                     for v in args[:4])
+        groups = groups.clone()
+        raw = edge_shifts.detach().to(device=device, non_blocking=True)
+        shift = raw.long()
+        invalid = (numbers.amin() < 0) | (groups.amin() < 0)
+        invalid |= (src.amin() < 0) | (src.amax() >= n) | (dst.amin() < 0) | (dst.amax() >= n)
+        invalid |= (shift.amin() <= -bias) | (shift.amax() >= bias)
+        if raw.is_floating_point():
+            invalid |= (raw != shift).any()
+        invalid, largest = torch.stack((invalid.long(), groups.amax())).tolist()
+        if invalid:
+            return host()
+        if largest and bool((groups[src] != groups[dst]).any()):
+            raise ValueError("Bond endpoints must belong to the same graph")
+
+        sx, sy, sz = shift.unbind(1)
+        self_loop = src == dst
+        negative = (sx < 0) | ((sx == 0) & ((sy < 0) | ((sy == 0) & (sz < 0))))
+        reverse = (src > dst) | (self_loop & negative)
+        # A zero-shift loop has no reverse orientation and fails pairing.
+        key = torch.minimum(src, dst) * n + torch.maximum(src, dst)
+        for column in (sx, sy, sz):
+            key = (key << bits) + (torch.where(reverse, -column, column) + bias)
+        ordered = torch.sort((key << 1) + reverse).values
+        forward, backward = ordered[::2], ordered[1::2]
+        bad_pair = ((forward & 1) != 0).any() | (backward != forward + 1).any()
+        duplicate = (forward[1:] == forward[:-1]).any()
+        if bool(bad_pair | duplicate):
+            # Preserve the public validation messages for malformed inputs.
+            return host()
+        pair = forward >> (3*bits + 1)
+        source, receiver = pair // n, pair % n
+        mask = (1 << bits) - 1
+        lattice = torch.stack([((forward >> (i*bits + 1)) & mask).int() - bias
+                               for i in (2, 1, 0)], dim=1)
+        if frame_builder is not None and largest == 0:
+            frame = frame_builder(numbers, groups, source, receiver, lattice)
+            if frame is not None:
+                return frame
+        return cls._from_validated_half_bonds(numbers, groups, source, receiver, lattice,
+                                               num_graphs=largest+1, split_species=True)
+
+    @classmethod
     def _from_single_cell_half_bonds(cls, numbers, source, receiver, lattice, *, incidence_backend="torch",
                                      with_incidence=True):
         """Build a single-cell half graph, including generic CSR by default."""
@@ -109,7 +190,7 @@ class PeriodicGraph:
 
     @classmethod
     def _from_validated_half_bonds(cls, numbers, batch, source, receiver, lattice, *, num_graphs,
-                                   incidence_backend="torch", with_incidence=True):
+                                   incidence_backend="torch", with_incidence=True, split_species=False):
         """Build geometry/species and optional CSR from a validated half list."""
         if type(with_incidence) is not bool:
             raise ValueError("with_incidence must be a boolean")
@@ -140,12 +221,18 @@ class PeriodicGraph:
             counts = torch.bincount(destinations, minlength=numbers.numel())
             graph._pointer = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
             graph._incidence_preparation = dict(backend="torch_stable",fallback_reason=None)
-        species, node_type = torch.unique(numbers, sorted=True, return_inverse=True)
+        if split_species:
+            species, node_type, sizes = torch.unique(numbers, sorted=True, return_inverse=True, return_counts=True)
+        else:
+            species, node_type = torch.unique(numbers, sorted=True, return_inverse=True)
         graph._node_type = node_type
         graph._species = tuple(species.tolist())
         graph._sender_type = (torch.stack((node_type[source], node_type[receiver]), dim=1).view(-1)[
             graph._incidences].int() if with_incidence else None)
-        graph._species_rows = tuple((node_type == i).nonzero().flatten() for i in range(len(graph._species)))
+        if split_species:
+            graph._species_rows = torch.argsort(node_type, stable=True).split(sizes.tolist())
+        else:
+            graph._species_rows = tuple((node_type == i).nonzero().flatten() for i in range(len(graph._species)))
         graph._cell_cache = None
         graph._species_cache = None
         graph._native_types_cache = None

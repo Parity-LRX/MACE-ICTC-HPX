@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.0 (2026-12-30)
+
+- Update ordinary, OMat-0 and MH-1 frozen execution with shape-aware messages,
+  fused node/readout paths and bounded multi-element projection workspaces.
+- Extend the fast complete-block schedules to automatic inference while retaining
+  paged and distributed fallback paths and their memory budgets.
+- Improve native LAMMPS full-graph admission and multilayer page planning,
+  retaining the existing page-activation fix and wide-index support.
+- Accelerate complete energy-and-force training through live species packing,
+  radial projection reuse and joint mixed adjoint updates.
+- Make validated CPU half-bond preprocessing the default OMat training dataset
+  route. Keep directed input selectable and preserve custom raw batches.
+- Support fresh e3nn model copies without mutating their source objects or global
+  JIT settings. Preserve original canonical parameter and checkpoint conventions.
+- Add the OMat training example, bilingual data-preparation/recovery guidance,
+  and regression coverage for the updated inference and training paths.
+
+The distribution remains `ictc-o3-hp` and the Python namespace remains
+`mace_ictc`. Neural features use FP32, with FP64 energy accumulation including
+offsets and ZBL. The dynamic paths do not require CUDA Graph capture, TF32 or
+BF16 compensation. Benchmark materials and development history are maintained
+separately from this release repository.
+
 ## 0.1.0 — 2026-12-11
 
 First public release of MACE-ICTC-HPX (High Performance Extreme).

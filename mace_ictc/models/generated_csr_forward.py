@@ -27,6 +27,26 @@ def topology(dst,n,kind='native',with_order_hint=False):
     return (*result,dst.new_empty(0)) if with_order_hint else result
 
 
+def _accumulate(columns, ni, bb, stride, m, mag, name, *, tangent):
+    scalar = ni == 1 and len(columns[bb]) == 1 and all(
+        len(columns[bb+j]) == 1 and columns[bb+j][0][1] == columns[bb][0][1] for j in range(m))
+    accum = name
+    for i in reversed(range(ni)):
+        terms = columns[bb + i * stride + mag]
+        if not terms:
+            continue
+        factors = (("th", f"p{i}"), ("h", f"t{i}")) if tangent else (("h", f"(g*x{i})"),)
+        for prefix, factor in factors:
+            if scalar:
+                h, a = terms[0]
+                factor = f"({factor}*{_literal(a)})"
+                basis = f"{prefix}{h}"
+            else:
+                basis = _sum(f"{_literal(a)}*{prefix}{h}" for h, a in terms)
+            accum = f"fmaf({factor},{basis},{accum})"
+    return f"{name}={accum};"
+
+
 def _source(p,projection):
     c=p['c'];hd=projection['hdim'];tiles=(c+31)//32
     limit=int(p.get('csr_accumulator_limit',48))
@@ -100,6 +120,9 @@ def _source(p,projection):
                 lines.append('{')
                 lines.append(f'const float g=('+read(f'G[e*{p["p"]*c}+{path*c}+channel]')+f')*w{path}*mask;')
                 for mag in range(m):
+                    if p.get("fused_receiver", False):
+                        lines.append(_accumulate(columns,ni,bb,bs,m,mag,f"y{path}_{mag}",tangent=False))
+                        continue
                     terms=[]
                     for i in range(ni):
                         coeff=columns[bb+i*bs+mag]

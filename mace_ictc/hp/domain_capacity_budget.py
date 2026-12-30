@@ -7,7 +7,8 @@ assembled outputs, native integration scratch, and communication state.  It is a
 preparation estimate, not a substitute for a real CUDA-allocation outcome.
 """
 
-from .native_capacity_budget import CudaMemorySnapshot, cuda_memory_snapshot
+from .native_allocator_handoff import return_native_scratch
+from .native_capacity_budget import CudaMemorySnapshot
 
 
 _MIB = 1 << 20
@@ -180,28 +181,6 @@ def domain_allocator_handoff(device, receipt, *, debug=False, memory_snapshot=No
     """
     if not isinstance(receipt, dict) or receipt.get("policy") != "native_domain_available_bytes":
         return None
-    reserve = receipt.get("native_return_reserve_bytes", 0)
-    if type(reserve) is not int or reserve <= 0:
-        return None
-    memory = cuda_memory_snapshot(device) if memory_snapshot is None else memory_snapshot
-    if not isinstance(memory, CudaMemorySnapshot):
-        raise TypeError("Expected a CudaMemorySnapshot")
-    unused = max(0, memory.torch_reserved_bytes - memory.torch_allocated_bytes)
-    if memory.driver_free_bytes >= reserve or unused < min(64 * _MIB, reserve):
-        return None
-    import torch
-
-    target = torch.device(device)
-    if target.index is None:
-        target = torch.device("cuda", torch.cuda.current_device())
-    result = dict(policy="native_domain_allocator_handoff", performed=True,
-                  device=str(target), native_return_reserve_bytes=reserve,
-                  driver_free_bytes_before=memory.driver_free_bytes,
-                  torch_reserved_unused_bytes=unused)
-    with torch.cuda.device(target):
-        torch.cuda.empty_cache()
-        if debug:
-            after = cuda_memory_snapshot(target)
-            result["driver_free_bytes_after"] = after.driver_free_bytes
-            result["torch_reserved_bytes_after"] = after.torch_reserved_bytes
-    return result
+    return return_native_scratch(device, receipt.get("native_return_reserve_bytes"),
+                                 policy="native_domain_allocator_handoff", debug=debug,
+                                 memory_snapshot=memory_snapshot)

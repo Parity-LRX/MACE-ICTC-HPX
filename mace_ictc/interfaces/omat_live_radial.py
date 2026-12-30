@@ -99,12 +99,14 @@ class _FixedBasisCache:
         self.keys = self.ages = self.values = None
         self.refs = ()
         self.clock = self.invalidations = 0
+        self.dense_metadata = 0
         self.last_stats = self.stats(0, 0, "not evaluated")
 
     def stats(self, hits, misses, reason=None):
         tensors = (self.keys, self.ages, self.values)
-        return dict(hits=hits, misses=misses, rows=0 if self.keys is None else self.keys.numel(),
-                    retained_bytes=sum(x.numel()*x.element_size() for x in tensors if x is not None),
+        return dict(hits=hits, misses=misses, rows=0 if self.values is None else self.values.size(0),
+                    layout="dense" if self.dense_metadata else "lru",
+                    retained_bytes=sum(x.nbytes for x in tensors if x is not None)+self.dense_metadata,
                     budget_bytes=self.cache_bytes, invalidations=self.invalidations,
                     bypass_reason=reason)
 
@@ -113,7 +115,21 @@ class _FixedBasisCache:
             self.invalidations += 1
         self.signature = None
         self.keys = self.ages = self.values = None
+        self.dense_metadata = 0
         self.refs = ()
+
+    @torch.no_grad()
+    def dense(self, indices, metadata, construct):
+        """Index every fixed basis knot by exact mean ID and knot ordinal."""
+        cold = self.values is None
+        if cold:
+            table = construct()
+            if table.nbytes + metadata > self.cache_bytes:
+                raise RuntimeError("Dense radial basis exceeded its admission estimate")
+            self.values, self.dense_metadata = table, metadata
+        count = indices.numel()
+        self.last_stats = self.stats(0, count) if cold else self.stats(count, 0)
+        return tuple(part.contiguous() for part in self.values.index_select(0, indices).unbind(dim=1))
 
     @torch.no_grad()
     def evaluate(self, keys, evaluate):
@@ -178,6 +194,7 @@ class RadialGrid:
             sorted=True, return_inverse=True)
         self.pairs, self.pair = self.ordered_pairs, self._ordered_slots
         self.share_pairs = config.radial_pair_sharing
+        self.optimized = config.training_execution == "auto"
         self._native_radial = native_radial
         self._native_radii_learnable = native_radial is not None and _learnable_radii(native_radial)
         budget = config.radial_basis_cache_bytes if basis_cache_bytes is None else basis_cache_bytes
@@ -189,6 +206,7 @@ class RadialGrid:
         self.pair_sharing, self.pair_sharing_reason = "ordered", "not requested"
         self.pair_layout_rebuilds = 0
         self.mean_classes = None
+        self._mean_ids = self._mean_codes = None
         device = species.device
         geometry = (self.lower, self.cutoff, self.intervals, self.elements, device)
         old_geometry = getattr(previous, "_geometry", None)
@@ -258,6 +276,7 @@ class RadialGrid:
             self._pair_signature = None
             self.pair_sharing, self.pair_sharing_reason = "ordered", reason
             self.mean_classes = None
+            self._mean_ids = self._mean_codes = None
             return
 
         numbers = model.atomic_numbers.reshape(-1)
@@ -281,7 +300,31 @@ class RadialGrid:
         self._pair_signature = signature
         self.pair_sharing, self.pair_sharing_reason = "exact_mean", None
         self.mean_classes = representatives.size(0)
+        self._mean_ids, self._mean_codes = active.long(), codes
+        if self.dense_shape(model) is None:
+            self._mean_ids = self._mean_codes = None
         self.pair_layout_rebuilds += 1
+
+    def dense_shape(self, model):
+        """Count both the jet payload and the full address/geometry metadata."""
+        if not self.optimized or self._mean_codes is None or not self.fixed.cache_bytes:
+            return None
+        radial = model.radial_embedding
+        bessel = getattr(radial, "bessel_fn", None)
+        def typename(module):
+            return getattr(module, "original_name", type(module).__name__)
+        frequencies = getattr(bessel, "bessel_weights", None)
+        if (typename(radial) != "RadialEmbeddingBlock" or typename(bessel) != "BesselBasis"
+                or not isinstance(frequencies, torch.Tensor) or frequencies.ndim != 1
+                or not getattr(radial, "apply_cutoff", True)):
+            return None
+        width = frequencies.numel()
+        rows = self.mean_classes*(self.intervals+1)
+        # Reserve a full active-mean index even for tiny initial batches. The
+        # same complete fixed table can later serve a different active set.
+        metadata = sum(t.nbytes for t in (self.attrs,self.radii,self.inverse,self._mean_codes))
+        metadata += self.mean_classes*self._mean_ids.element_size()
+        return (rows, width, metadata) if rows*width*24+metadata <= self.fixed.cache_bytes else None
 
     def for_distances(self, distances):
         # The input remains the native FP32 bond radius. Form the affine
@@ -311,14 +354,15 @@ class RadialGrid:
             pair_sharing_reason=self.pair_sharing_reason, mean_classes=self.mean_classes,
             pair_layout_rebuilds=self.pair_layout_rebuilds)
         return _View(self, coordinate.float(), index, edges, radii, gather, occupied.numel(),
-                     pair*(self.intervals+1) + knots % (self.intervals+1))
+                     pair*(self.intervals+1) + knots % (self.intervals+1), knots)
 
 
 class _View:
-    def __init__(self, grid, coordinate, index, edges, radii, gather, cells, basis_keys):
+    def __init__(self, grid, coordinate, index, edges, radii, gather, cells, basis_keys, knots):
         self.grid, self.coordinate, self.index = grid, coordinate, index
         self.edges, self.radii = edges, radii
         self.basis_keys = basis_keys
+        self.knots = knots
         self.lower, self.upper = gather.split(cells)
 
     def coefficients(self, jet):
@@ -332,18 +376,47 @@ class _View:
     def basis(self, model):
         signature, refs, reason = self.grid._basis_signature(model)
         fixed = self.grid.fixed
+        token = getattr(self.grid, "token", None)
+        if token is not None and token[1] != torch.cuda.current_stream(self.radii.device).cuda_stream:
+            # Never consume or replace a different stream's mutable basis cache.
+            self.grid.last_counts["basis_cache"] = fixed.stats(0, self.radii.numel(), "different CUDA stream")
+            return self._basis(model, self.edges, self.radii)
         if reason is not None:
             fixed.clear()
             fixed.last_stats = fixed.stats(0, self.radii.numel(), reason)
             result = self._basis(model, self.edges, self.radii)
         else:
+            dense = self.grid.dense_shape(model)
+            signature = signature, dense
             if signature != fixed.signature:
                 fixed.clear()
                 fixed.signature, fixed.refs = signature, refs
-            result = fixed.evaluate(self.basis_keys, lambda missing: self._basis(model,
-                self.edges.index_select(1, missing), self.radii.index_select(0, missing)))
+            if dense is not None:
+                span = self.grid.intervals + 1
+                ids = self.grid._mean_ids.index_select(0, self.knots // span)
+                keys = ids*span + self.knots % span
+                result = fixed.dense(keys, dense[2], lambda: self._complete(model, *dense[:2]))
+            else:
+                result = fixed.evaluate(self.basis_keys, lambda missing: self._basis(model,
+                    self.edges.index_select(1, missing), self.radii.index_select(0, missing)))
         self.grid.last_counts["basis_cache"] = self.grid.basis_cache_info()
         return result
+
+    def _complete(self, model, rows, width):
+        grid = self.grid
+        span = grid.intervals+1
+        table = grid.radii.new_empty(rows,3,width)
+        # Keep the promoted basis and JVP working set bounded independently
+        # of the number of mean classes, elements, and interpolation knots.
+        page = max(1,(64 << 20)//(8*max(grid.elements, 3*width)))
+        for begin in range(0,rows,page):
+            end = min(rows, begin+page)
+            row = torch.arange(begin,end,device=grid.radii.device)
+            code = grid._mean_codes.index_select(0,row//span)
+            edges = torch.stack((code//grid.elements, code%grid.elements))
+            jets = self._basis(model, edges, grid.radii.index_select(0,row%span))
+            torch.stack(jets, dim=1, out=table[begin:end])
+        return table
 
     def _basis(self, model, edges, radii):
         state = _promoted_state(model.radial_embedding)
@@ -365,7 +438,7 @@ class _View:
 
 
 def tables(model, grid, distances, *, linear_schedule, projection_schedule="full",
-           projection_chunk_bytes=256 << 20, message_schedule="projected"):
+           projection_chunk_bytes=256 << 20, message_schedule="projected", accelerated=False):
     """Build live gate and density coefficients, retaining their parameter graph."""
     from ..models.streamed_gate_message import _folded_weights
 
@@ -390,7 +463,7 @@ def tables(model, grid, distances, *, linear_schedule, projection_schedule="full
             from .omat_radial_coefficients import hermite_project
 
             gates.append(hermite_project(hidden, weight, view.lower, view.upper, grid.inverse,
-                                        chunk_bytes=projection_chunk_bytes))
+                                        chunk_bytes=projection_chunk_bytes, accelerated=accelerated))
         elif projection_schedule == "full":
             coefficients = view.coefficients(hidden)
             gates.append(F.linear(coefficients, weight.to(coefficients)).float().contiguous())
@@ -412,11 +485,15 @@ def density_values(table, coordinate, index):
     return torch.where(index[:, None] >= 0, value, 0.)
 
 
-def prepare_message(spec, *, joint_mixed, adjoint_tile):
+def prepare_message(spec, *, joint_mixed, adjoint_tile, accelerated=False):
     """Use the shared HPX polynomial half-bond first/mixed adjoints."""
-    result = dict(spec, live_gate_degree=5, live_gate_degree_layout=True, live_gate_shards=1)
+    result = dict(spec, live_gate_degree=5, live_gate_degree_layout=True, live_gate_shards=1,
+                  accelerated_training=accelerated, omat_training=accelerated)
     result["live_gate_extensions"] = live_message.prepare(result, 1, adjoint_tile)
     if joint_mixed:
         result["joint_extension"] = joint_message.prepare(result)
+    if accelerated and adjoint_tile == 64:
+        from .omat_primary import prepare
+        result["omat_primary"] = prepare(result)
     result["live_message_function"] = joint_message.Message if joint_mixed else live_message.Message
     return result

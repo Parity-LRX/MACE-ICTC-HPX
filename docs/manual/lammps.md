@@ -13,7 +13,7 @@ pair_coeff * * CHECKPOINT ELEMENT_1 ELEMENT_2 ...
 
 这是 HPX 原生周期推理接口。LAMMPS/Kokkos 提供 GPU 原子数据、邻居表、分域和积分，嵌入式 Python 创建 HPX 模型计划，CUDA 内核完成半键消息与显式力伴随。
 
-默认 `execution_profile auto`：完整单块复用原快路径，多层普通模型分页时按结构选择 GPU rolling 或 prefix。`execution_profile speed` 强制完整图，`execution_profile capacity capacity_multilayer_schedule prefix capacity_state_storage host` 切回原 prefix。详见[默认推理调度](inference.md)，这些显式 pair-style 选项需要重新构建当前 C++ 接口。
+默认 `execution_profile auto` 按模型、拓扑和显存预算选择单块或分页。多层普通模型需要分页时，按结构选择 GPU rolling 或 prefix。`execution_profile speed` 强制每个 rank 使用完整本地图。`execution_profile capacity capacity_multilayer_schedule prefix capacity_state_storage host` 选择原多层 prefix 调度。显式 pair-style 选项需要重新构建当前 C++ 接口。详见[默认推理调度](inference.md)。
 
 它直接加载支持的普通 ICTC checkpoint、MH-1 或 OMat 模型。该模式不需要 `.pt2` 导出，不把坐标或邻居图固定成 CUDA Graph。模型参数固定，坐标、晶胞、元素与邻居状态按实际运行更新。
 
@@ -29,13 +29,33 @@ flowchart TD
 
 建图、模型常量与当前数值工作区分开维护。邻居重建更新图相关计划；冻结权重不必在每一步重复转换。
 
-原生双层 capacity 调度默认分块导出半键，并在主机保存完整拓扑，支持单 rank 和原生多 rank 层间交换。流式构图使用有界 GPU 端点暂存与本地行标签，双层原生 MPI 分页还可使用[临时CPU邻接索引](multi_gpu.md#临时cpu邻接索引)，避免在 Kokkos 邻居表之外再分配整图 GPU 半键数组。重建时，接口先同步计算，再释放旧图、分页及图相关工作区，之后才分配替代拓扑；冻结权重和可复用径向系数继续保留。该路径覆盖普通模型、OMat-0 和 MH-1，需要匹配的新 Python 包与重新编译的 C++ 接口。
+原生双层容量调度使用主机拓扑时，分块导出半键，并在主机保存完整拓扑，支持单 rank 和原生多 rank 层间交换。流式构图使用有界 GPU 端点暂存与本地行标签，双层原生 MPI 分页还可使用[临时CPU邻接索引](multi_gpu.md#临时cpu邻接索引)，避免在 Kokkos 邻居表之外再分配整图 GPU 半键数组。重建时，接口先同步计算，再释放旧图、分页及图相关工作区，之后才分配替代拓扑。冻结权重和可复用径向系数继续保留。该路径覆盖普通模型、OMat-0 和 MH-1，需要匹配的新 Python 包与重新编译的 C++ 接口。
 
 启动前设置 `HPX_LAMMPS_TOPOLOGY=device` 可切回原生整图 GPU 半键导出，默认值为 `auto`。策略在模型加载时固定，修改后须重启进程。speed、多于两层的调度和独立 PyTorch 入口沿用各自的构图方式。分页仍需为主机拓扑、邻居重建和 LAMMPS/Kokkos 原子与邻居数组预留内存，GPU 缓冲有界不代表整个模拟的存储固定。
 
-在默认 CUDA 拓扑构建下，单 rank 多页原生双层 OMat-0／MH-1 调度根据 LAMMPS/Kokkos 分配后剩余的工作空间设置自动分页上限。预算计入可复用的 PyTorch 缓存，并预留汇总力和逐原子能量的输出空间。显存压力触发缩页时，每次整图计算同步完成后还会将 PyTorch 闲置缓存归还 CUDA 驱动，供后续 Kokkos 排序和邻居分配使用。该操作作用于本进程的闲置缓存，活动输出和冻结系数保持有效。显式设置 `capacity_tile_atoms` 或 `capacity_max_tile_atoms` 中任意一项时，沿用固定页大小和原缓存策略。`MFF_DEBUG_BUNDLE=1` 会记录实际页大小、显存预算和分配器交接。
+原生单 rank 双层 OMat-0 和 MH-1 在使用主机半键、CUDA 拓扑构建和默认径向设置时，每次邻居表重建都根据剩余显存选择整图或分页。估算使用转换后模型的张量尺寸和当前半键数。OMat-0 按单个角阶中最宽的路径投影估算显存，MH-1 分别计算隐藏特征和卷积消息的宽度。检查点文件名和输出头名称不参与决策。可用空间包含 PyTorch 可复用缓存，并扣除工作区余量和原生排序、邻居表增长所需空间。分页还要预留合并输出的空间，并逐页检查实际中心原子、一跳接收原子、完整两跳邻域及半键数。过大的区域继续二分，物理截断半径和邻域保持不变。
+
+估算无法保证任意输入都能分配成功。整图计算同步完成后，驱动剩余空间不足且有足够可回收缓存时，才释放闲置的 PyTorch 缓存。显式设置 `capacity_tile_atoms` 或 `capacity_max_tile_atoms` 中任意一项会保留固定上限和原缓存策略。自定义径向策略沿用原有分页估算。设置 `MFF_DEBUG_BUNDLE=1` 可以查看 `native_capacity_budget` 的整图估算、实际页数、执行路径和分配器交接记录。支持范围仍以 [OMat-0](omat0.md) 和 [MH-1](mh1.md) 的模型加载条件为准。
 
 双层多 rank 路径还会协商统一的 device／host 特征检查点及页上限。host 检查点只保存实际通信的边界行，内部状态在 GPU 页内重算，逆向通信维持原 FP64 部分和与加法顺序。整次调用结束时，仅在 CUDA 空闲量不足以容纳后续原生暂存、且存在可回收 PyTorch 缓存时执行分配器交接。显式页上限固定页面尺寸，`capacity_state_storage host/device` 可覆盖检查点选择。详见 [MPI 边界分页](multi_gpu.md#双层模型的边界分页)。
+
+单 rank 普通双层模型（Le=3，Lh=1 或 3，C≥64）使用原生主机半键、CUDA 构图和受支持的冻结映射时，从 4096 个原子起按可用显存选择单块或分页。每次重建先估算整图各阶段峰值，预留输出、排序和邻居增长空间。分页后逐页校验实际两跳节点、首层接收节点和半键数。整套静态拓扑与最大工作区能同时驻留时，在邻居更新前复用各页的索引和 CSR。坐标、晶胞和几何量逐步更新。其余多页情况按页传输拓扑。
+
+对上述普通模型，默认 `execution_profile auto` 可在导出拓扑前完成设备整图准入。重新构建的原生接口先释放旧图，再统计包含 skin 的完整邻居表半键数，按同一工作区及原生增长预算判断整图是否可容纳。获准后直接调用完整图后端，并保留 `auto` 的工作区预算，省去 CPU 拓扑导出、分页准备及重新上传。每次邻居重建都重新判断，放不下时仍走主机拓扑与分页。显式页上限、显式 `capacity` 模式、多 rank 及不受支持的模型保留原路径。启动前设置 `HPX_NATIVE_SINGLE_DIRECT=0` 可关闭这项双层导出前检查，继续使用主机拓扑预算。此功能需要重新编译 USER-MFFTORCH，`MFF_DEBUG_BUNDLE=1` 会将获准整图记录为 `topology_backend=cuda_native_direct`。
+
+整图调用同步后，只有驱动可用显存低于预留量且有足够的闲置缓存时，普通模型才归还 PyTorch 缓存。预算无法保证 Kokkos 后续分配成功，若走主机导出路径，主机还需容纳全部拓扑。显式设置任一页上限可保留原策略。用 `MFF_DEBUG_BUNDLE=1` 查看 `native_capacity_budget` 中的 `route`（`direct`、`resident`、`streamed`）、估算峰值与分配器交接记录。
+
+原生单 rank 的普通三层及以上模型（Lh=Le=3，C64 或 C128）沿用设备端半键和现有逐层调度。默认自动选择滚动检查点时，超过名义页上限的整图会按实际半键数、每层宽度、完整反向传播工作区和剩余显存再次检查。预留输出和原生工作空间后还能容纳整图时，直接用单块计算。否则保留原有的一跳分页上限。此项放宽仅适用于全自动配置，显式指定页上限、逐层策略、状态存储或执行模式 `capacity` 均沿用原策略。
+
+同一全自动单卡配置下，三层及以上、Lh=Le=3、C>128 的普通模型沿用逐层前缀重算（`prefix`）。通过结构检查后，每次重建按当前显存和实际通道、路径、半键尺寸估算整图峰值。整图放不下时，按每个一跳页面的实际节点、中心原子和半键数继续二分。层间特征和伴随保存在主机，仅按页传输所需行。主机内存需求仍随原子数、宽度和层数增加。显式设置和多 rank 调度沿用原策略。
+
+### 普通模型的整图检查和消息内核
+
+上述原生预算的判断优先。若原生预算尚未给出结论，三层及以上的普通模型可在单 rank 上额外检查能否用单块计算。此检查要求 CUDA 拓扑、`execution_profile auto`、逐层策略和状态存储均为 `auto`，且未显式设置页上限。仅当图超过名义页上限且模型信息足够时，才按实际半键数、模型宽度、完整反向工作区、输出和原生预留量估算。显存充足时，原控制器保留层间恒等交换并使用整图内核。否则按原策略分页和缓存。设置 `MFF_DEBUG_BUNDLE=1` 后，可在执行计划的 `auto_complete_admission` 中查看本次额外检查的结果和实际页界限。
+
+`auto` 和 `speed` 均可在合格的完整本地图上使用冻结消息内核。整图计算时，`auto` 仅用完整模型预算之外的剩余显存分配首层矩工作区。分页时，单卡双层接收前缀以及单卡或 MPI 的多层检查点页可在满足条件时借用现有临时存储额度计算首层矩。额度不足时沿用原首层消息。双层 MPI 保留原首层消息和缓存。后续层在合格的单卡或 MPI 页上可使用紧凑接收内核，输入伴随仍覆盖全部 halo 行。节点归属、通信次数和交换次序不变。
+
+各内核独立检查 GPU 架构和模型条件。SM80 的默认内核选择以及其他设备可用的角基融合和读出见[冻结推理说明](inference.md)。在所有 rank 启动前设置 `HPX_AUTO_MESSAGES=0`，可恢复此前的 `auto` 消息调度并关闭额外的整图检查。原生拓扑预算和 `HPX_NATIVE_SINGLE_DIRECT` 仍独立生效。
 
 原生模型准备阶段在每个 rank 初始化 FP64 晶胞行列式所需的线性代数资源，随后才协商分页预算。
 
@@ -128,7 +148,7 @@ pair_coeff * * /models/mh1.model Li P S
 
 | 选项 | 默认 | 值与作用 |
 |---|---|---|
-| `execution_profile` | `auto` | `auto/speed/capacity`；默认分页或完整单块，speed 强制完整图 |
+| `execution_profile` | `auto` | `auto` 选择单块或分页，`speed` 强制完整本地图，`capacity` 沿用原容量调度 |
 | `capacity_multilayer_schedule` | `auto` | `auto/prefix/layer_rolling/layer_checkpoint`；仅多层普通模型 |
 | `capacity_state_storage` | `auto` | `auto/host/device`；双层 MPI 按显存协商，rolling 默认 device，prefix 默认 host |
 | `capacity_tile_atoms` | 按模型与设备 | 每页中心原子上限，正整数 |
@@ -319,6 +339,8 @@ thermo_style custom step pe c_pvir[1] c_pvir[2] c_pvir[3] c_pvir[4] c_pvir[5] c_
 Python 应力与 LAMMPS 压力存在符号和单位转换。不要把含动能的 `pxx` 与势能应变导数直接比较。
 
 普通模型、MH-1 和 OMat-0 的 `native_periodic` 路径均在 HPX 求力过程中生成全局应变导数。请求压力时复用半键梯度并进行 FP64 归约，随后由接口转换为 LAMMPS virial，不切换到通用应变自动微分。每个 MPI rank 返回本地 owned 能量的应变导数，LAMMPS 对各 rank 的 virial 求和。晶胞变化和邻居重建后，周期位移、体积及对应的归约计划随之更新。
+
+普通模型请求全局 virial 时，完整图以及 `prefix` 分页的能量和伴随计算沿用原消息路径。`prefix` 在此之前单独执行投影前向，这一步不计算 virial，仍可使用后续层的紧凑接收前向内核。多层检查点页仍可使用 `auto` 页内优化。`layer_rolling` 页的前向、重算和伴随使用同一首层角基，几何归约精度和 MPI 交换协议不变。
 
 当前原生路径不提供 `compute stress/atom` 所需的逐原子 virial，也不提供导出 core 的 `compute mff/torch/phys` 物理缓存。请求这些量会明确报错。逐原子能量 `compute pe/atom` 属于支持输出。
 

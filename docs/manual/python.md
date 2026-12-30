@@ -228,14 +228,21 @@ mff-train \
 |---|---|
 | `--dtype float32` | FP32 学习特征；CLI 默认 dtype 不是本手册的 HPX 训练设置，因而明确填写 |
 | `--periodic-bonds` | 开启周期半键训练与 FP64 能量归约 |
+| `--periodic-training-execution auto/legacy` | 默认 auto 使用适用的训练融合、分段元素归约与有界打包；legacy 恢复此前实现 |
 | `--periodic-first-message direct/moments` | 第一层调度；默认 direct |
 | `--periodic-species-linear batched/grouped` | 多元素线性层；默认 batched |
 | `--periodic-training-workspace default/bounded` | cotangent 工作区 |
+| `--periodic-training-degree 3/5` | 径向插值阶数；默认五次。显式选三次且未指定区间数时，训练器使用 1536 区间 |
+| `--periodic-training-intervals` | 径向区间数；五次默认 128 |
 | `--gradient-accumulation-steps` | 微批量梯度累积，不等于增大单次驻留 batch |
 | `--checkpoint-interval-steps` | 保存带训练状态的 recovery checkpoint |
 | `--checkpoint-state-source auto/raw/ema/swa` | 部署所用权重的选择元数据 |
 
 周期半键训练需要未填充的完整双向边表；不要同时开启把不同样本填充到固定 node/edge 长度的选项。
+
+`prepare_periodic(model, training=True, training_execution='legacy')` 是 Python 中对应的切回入口。调度只改变执行方式，所有原始学习参数、元素库、能量基线和损失保持不变。多元素打包受填充上限约束，元素分布失衡时继续使用 grouped 路径。推理和分页容量配置不受此训练选项控制。
+
+适用的普通模型训练会在当前帧内筛除截断之外的候选边并按空间位置排列节点，返回前将力和逐原子能量恢复为输入顺序。邻居表和排序随每一帧重新构造，不会改写可复用的 `PeriodicGraph`。需要应力、原子掩码或位置输入梯度的调用沿用原路径。`ForceTrainer` 默认仍采用五次插值。直接调用底层 Python 入口选三次插值时，请明确传入 `prepare_periodic(model, training=True, degree=3, intervals=1536)`；底层函数不继承训练器的区间默认值。
 
 ## 9. 普通 checkpoint 的微调与断点续训
 

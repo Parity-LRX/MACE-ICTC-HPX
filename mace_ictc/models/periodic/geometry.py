@@ -9,14 +9,22 @@ from ..adjoint_requirements import required_gradients
 
 
 @triton.jit
+def _divide(x, y):
+    if y.dtype == tl.float64:
+        return x / y
+    else:
+        return tl.div_rn(x, y)
+
+
+@triton.jit
 def _coordinates(X, U, R, E, B: tl.constexpr):
-    edge = tl.program_id(0) * B + tl.arange(0, B)
+    edge = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     x = tl.load(X + edge*3, edge < E, 0.)
     y = tl.load(X + edge*3 + 1, edge < E, 0.)
     z = tl.load(X + edge*3 + 2, edge < E, 0.)
     radius = tl.sqrt(x*x + y*y + z*z)
     tl.store(R + edge, radius, edge < E)
-    inverse = tl.div_rn(1., tl.maximum(radius, 1e-8))
+    inverse = _divide(1., tl.maximum(radius, 1e-8))
     tl.store(U + edge*3, x*inverse, edge < E)
     tl.store(U + edge*3 + 1, y*inverse, edge < E)
     tl.store(U + edge*3 + 2, z*inverse, edge < E)
@@ -26,18 +34,18 @@ def _coordinates(X, U, R, E, B: tl.constexpr):
 def _adjoints(X, R, V, W, H, DX, DV, DW, E, B: tl.constexpr,
               HAS_V: tl.constexpr, HAS_W: tl.constexpr, MIXED: tl.constexpr,
               NEED_X: tl.constexpr, NEED_V: tl.constexpr, NEED_W: tl.constexpr):
-    edge = tl.program_id(0) * B + tl.arange(0, B)
+    edge = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     ix = edge * 3
     valid = edge < E
     x, y, z = tl.load(X+ix, valid, 0.), tl.load(X+ix+1, valid, 0.), tl.load(X+ix+2, valid, 0.)
     r = tl.load(R+edge, valid, 0.)
-    inverse = tl.div_rn(1., tl.maximum(r, 1e-8))
+    inverse = _divide(1., tl.maximum(r, 1e-8))
     ux, uy, uz = x*inverse, y*inverse, z*inverse
     active = r >= 1e-8
     positive = r > 0.
-    radius_x = tl.where(positive, tl.div_rn(x, r), 0.)
-    radius_y = tl.where(positive, tl.div_rn(y, r), 0.)
-    radius_z = tl.where(positive, tl.div_rn(z, r), 0.)
+    radius_x = tl.where(positive, _divide(x, r), 0.)
+    radius_y = tl.where(positive, _divide(y, r), 0.)
+    radius_z = tl.where(positive, _divide(z, r), 0.)
     if HAS_V and (not MIXED or NEED_X):
         vx, vy, vz = tl.load(V+ix, valid, 0.), tl.load(V+ix+1, valid, 0.), tl.load(V+ix+2, valid, 0.)
         uv = ux*vx + uy*vy + uz*vz
@@ -77,7 +85,7 @@ def _adjoints(X, R, V, W, H, DX, DV, DW, E, B: tl.constexpr,
                 dy += (normal*uy - uv*hy - uh*vy)*scale
                 dz += (normal*uz - uv*hz - uh*vz)*scale
             if HAS_W:
-                scale = tl.where(positive, tl.div_rn(w, r), 0.)
+                scale = tl.where(positive, _divide(w, r), 0.)
                 dx += (hx-radius_x*rh)*scale
                 dy += (hy-radius_y*rh)*scale
                 dz += (hz-radius_z*rh)*scale

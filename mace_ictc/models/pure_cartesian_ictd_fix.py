@@ -1677,15 +1677,21 @@ class ICTDBridgeUSymmetricContractionSO3(nn.Module):
         node_type_idx: torch.Tensor | None = None,
         *,
         _flat_circuit: bool = False,
+        _training_execution: str = "auto",
     ) -> torch.Tensor:
         deployment=getattr(self,"_deployment_contraction",None)
         if (deployment is None and node_type_idx is not None and _flat_circuit
                 and getattr(self, "_factorized_contraction", False)):
             from .factorized_contraction import factorized_contractions
 
-            factorized = factorized_contractions(self, node_feats, node_type_idx, flat=True)
+            factorized = factorized_contractions(self, node_feats, node_type_idx, flat=_flat_circuit,
+                                                training_execution=_training_execution)
             if factorized is not None:
                 return factorized
+        if _flat_circuit == "components":
+            node_feats = _merge_irreps({l:node_feats[:,self.channels*l*l:self.channels*(l+1)**2]
+                                       .reshape(len(node_feats),2*l+1,self.channels).transpose(-2,-1)
+                                       for l in range(self.lmax+1)},self.channels,self.lmax)
         x = _so3_flat_to_mace_features(node_feats, self.channels, self.lmax)
         if deployment is not None:
             if node_type_idx is None:node_type_idx=node_attrs.argmax(-1)
@@ -1696,7 +1702,7 @@ class ICTDBridgeUSymmetricContractionSO3(nn.Module):
             return self.symmetric_contractions(x, node_attrs)
         if getattr(self, "_factorized_contraction", False):
             from .factorized_contraction import factorized_contractions
-            factorized = factorized_contractions(self, x, node_type_idx)
+            factorized = factorized_contractions(self, x, node_type_idx, training_execution=_training_execution)
             if factorized is not None:
                 return factorized
         if getattr(self, "_compact_contraction", False):
@@ -1750,6 +1756,7 @@ class ICTDBridgeUProductBasisBlockSO3(nn.Module):
         node_type_idx: torch.Tensor | None = None,
         *,
         _flat_circuit: bool = False,
+        _training_execution: str = "auto",
     ) -> torch.Tensor:
         out = self.linear(
             self.symmetric_contractions(
@@ -1757,6 +1764,7 @@ class ICTDBridgeUProductBasisBlockSO3(nn.Module):
                 node_attrs,
                 node_type_idx=node_type_idx,
                 _flat_circuit=_flat_circuit,
+                _training_execution=_training_execution,
             )
         )
         if sc is not None:
@@ -4008,6 +4016,7 @@ class PureCartesianICTDFix(nn.Module):
         _periodic_messages: tuple | None = None,
         _periodic_species_rows: tuple | None = None,
         _periodic_flat_contraction: bool = False,
+        _periodic_training_execution: str = "auto",
         _fp64_energy: bool = False,
         _periodic_scalar_product: callable | None = None,
     ):
@@ -4127,9 +4136,11 @@ class PureCartesianICTDFix(nn.Module):
                     )
             if _periodic_scalar_product is not None and layer_idx == self.num_interaction - 1:
                 h = _periodic_scalar_product(message, sc, _periodic_species_rows)
-            elif _periodic_flat_contraction and isinstance(product, ICTDBridgeUProductBasisBlockSO3):
+            elif (_periodic_flat_contraction or _periodic_training_execution == "legacy") and isinstance(
+                    product, ICTDBridgeUProductBasisBlockSO3):
                 h = product(node_feats=message, sc=sc, node_attrs=node_attrs, node_type_idx=compact_idx,
-                            _flat_circuit=True)
+                            _flat_circuit=_periodic_flat_contraction,
+                            _training_execution=_periodic_training_execution)
             elif isinstance(
                 product,
                 (CueqMACEProductBasisBlockSO3, ICTDBridgeUProductBasisBlockSO3),

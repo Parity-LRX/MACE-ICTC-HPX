@@ -43,7 +43,7 @@
   ```
 - 安装本仓库：
   ```bash
-  pip install -e '.[hp,train,conversion]'  # 在 ICTC-O3-HPX 仓库根目录
+  pip install -e '.[hp,train,conversion]'  # 在 MACE-ICTC-HPX 仓库根目录
   ```
 
 ### 1.3 LibTorch 路径
@@ -76,7 +76,7 @@ git checkout stable_22Jul2025_update5
 
 ## 3. 安装 USER-MFFTORCH 到 LAMMPS 源码树
 
-在 **ICTC-O3-HPX 仓库根目录**，推荐使用可预览、可重复执行的安装器：
+在 **MACE-ICTC-HPX 仓库根目录**，推荐使用可预览、可重复执行的安装器：
 
 ```bash
 python lammps_user_mfftorch/install.py /path/to/lammps

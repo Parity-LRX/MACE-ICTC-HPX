@@ -4,7 +4,7 @@
 
 HPX 的全称是 **High Performance Extreme**。本说明书从安装、模型准备、Python 训练与推理写到 LAMMPS 的专用 GPU 接口，面向需要实际运行原子模拟的用户。
 
-公开 0.1.0 版本的仓库名为 `MACE-ICTC-HPX`，pip 发行名仍为 `ictc-o3-hp`，Python 包名仍为 `mace_ictc`。这是兼容既有 checkpoint 和导入语句的命名约定。
+仓库名为 `MACE-ICTC-HPX`，pip 发行名仍为 `ictc-o3-hp`，Python 包名仍为 `mace_ictc`。这是兼容既有 checkpoint 和导入语句的命名约定。
 
 ## 阅读顺序
 

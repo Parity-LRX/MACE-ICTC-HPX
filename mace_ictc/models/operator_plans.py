@@ -17,8 +17,9 @@ def supports_triton_cuda(device: torch.device) -> bool:
 def mace_backbone_core(model: torch.nn.Module) -> torch.nn.Module:
     """Unwrap deployment/DDP wrappers without selecting an unrelated backbone."""
     from .pure_cartesian_ictd_fix import PureCartesianICTDFix
+    from .zbl import ZBLRepulsionWrapper
     while not isinstance(model, PureCartesianICTDFix):
-        child = getattr(model, "module", None)
+        child = model.base_model if type(model) is ZBLRepulsionWrapper else getattr(model, "module", None)
         if child is None:
             child = getattr(model, "model", None)
         if not isinstance(child, torch.nn.Module) or child is model:

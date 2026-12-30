@@ -111,9 +111,10 @@ class ProjectedNodeUpdate(torch.autograd.Function):
         ctx.save_for_backward(*inputs)
         features = None
         energies = node_buffer(paths, (paths.size(0),), stage, dtype=torch.float64)
+        evaluator = getattr(stage, "frozen_vjp", stage).evaluate
         for sl in stage.slices():
             message = stage.path_projection.forward(paths, sl)
-            feature, energy = stage.evaluate(message, density[sl], previous[sl], projected[sl], sl)
+            feature, energy = evaluator(message, density[sl], previous[sl], projected[sl], sl)
             if features is None:
                 features = node_buffer(feature, (len(paths), feature.size(1)), stage)
             features[sl].copy_(feature)
@@ -127,6 +128,16 @@ class ProjectedNodeUpdate(torch.autograd.Function):
         needed = ctx.needs_input_grad[:4]
         destinations = [node_buffer(x, x.shape, stage) if flag else None for x, flag in zip(inputs, needed, strict=True)]
         for sl in stage.slices():
+            if hasattr(stage, "frozen_vjp"):
+                if torch.is_grad_enabled():
+                    raise RuntimeError("Frozen node fusion supports inference first derivatives")
+                message = stage.path_projection.forward(inputs[0], sl)
+                _, result = stage.frozen_vjp.vjp(message, *(x[sl] for x in inputs[1:]), sl, needed,
+                    None if feature_gradient is None else feature_gradient[sl],
+                    None if energy_gradient is None else energy_gradient[sl])
+                _write_gradients(destinations, (g for g, flag in zip(result, needed) if flag), stage, sl)
+                del message, result
+                continue
             local = _local_inputs(inputs, stage, sl, needed)
             with torch.enable_grad():
                 outputs = stage.evaluate(*local, sl)
@@ -148,6 +159,13 @@ class ProjectedLastEnergy(torch.autograd.Function):
         destinations = [node_buffer(x, x.shape, stage) if flag else None for x, flag in zip(inputs, needed, strict=True)]
         energies = node_buffer(paths, (paths.size(0),), stage, dtype=torch.float64)
         for sl in stage.slices():
+            if hasattr(stage, "frozen_vjp"):
+                message = stage.path_projection.forward(paths, sl)
+                energy, result = stage.frozen_vjp.vjp(message, *(x[sl] for x in inputs[1:]), sl, needed, last=True)
+                energies[sl].copy_(energy)
+                _write_gradients(destinations, (g for g, flag in zip(result, needed) if flag), stage, sl)
+                del message, energy, result
+                continue
             local = _local_inputs(inputs, stage, sl, needed)
             with torch.enable_grad():
                 feature, energy = stage.evaluate(*local, sl)

@@ -100,7 +100,8 @@ const int64_t s=S[e],d=D[e];""")
 
 
 @lru_cache(maxsize=None)
-def _extension(specs, xdim, odim, c, paths, offsets, counts, rows, hdim, bdim, tile, degree_layout, degree, directed):
+def _extension(specs, xdim, odim, c, paths, offsets, counts, rows, hdim, bdim, tile, degree_layout, degree, directed,
+               accelerated=False, adjacent=False):
     from torch.utils.cpp_extension import load_inline
 
     args = specs, xdim, odim, c, paths, offsets, counts, rows, hdim, bdim
@@ -114,6 +115,13 @@ def _extension(specs, xdim, odim, c, paths, offsets, counts, rows, hdim, bdim, t
 """
     source += _polynomial_helpers(degree, c*paths) + coefficient_adjoint_source(c*paths, degree)
     source += first_adjoint_kernel(*args, tile, degree, directed=directed)
+    fast_first = accelerated and not directed and degree_layout and tile == 64 and c in (64,128)
+    if fast_first:
+        source = source.replace("template<bool NeedY, bool NeedR>",
+                                "template<bool NeedY, bool NeedR,bool GeometryOnly=false>")
+        source = source.replace("if(need_table)accumulate_coefficients",
+                                "if(!GeometryOnly&&need_table)accumulate_coefficients")
+        source = re.sub(r'const (float|int64_t|int32_t)\* ([A-Z]+)',r'const \1* __restrict__ \2',source)
     source += mixed_adjoint_kernel(*args, degree_layout, degree=degree, directed=directed)
     source += f"""
 void live_first(torch::Tensor x,torch::Tensor h,torch::Tensor r,torch::Tensor j,torch::Tensor table,
@@ -149,12 +157,26 @@ void live_mixed(torch::Tensor x,torch::Tensor h,torch::Tensor tx,torch::Tensor t
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }}
 """
+    if fast_first:
+        source = source.replace("if(need_y&&need_r) { LAUNCH(true,true); }", """
+    if(need_y&&need_r&&!need_table){
+        first<true,true,true><<<e,GEOMETRY_THREADS,0,stream>>>(x.data_ptr<float>(),h.data_ptr<float>(),
+            table.data_ptr<float>(),r.data_ptr<float>(),j.data_ptr<int32_t>(),s.data_ptr<int64_t>(),
+            d.data_ptr<int64_t>(),v.data_ptr<float>(),dx.data_ptr<float>(),dy.data_ptr<float>(),nullptr,
+            x.size(0),e,dr.data_ptr<float>(),nullptr,table.size(0),shards,false);
+    }else if(need_y&&need_r) { LAUNCH(true,true); }""".replace("GEOMETRY_THREADS", str(32*first_tiles)))
     declaration = ("#include <torch/extension.h>\nvoid live_first(" + ",".join(["torch::Tensor"]*12)
         + ",int64_t,bool,bool,bool);\nvoid live_mixed(" + ",".join(["torch::Tensor"]*15) + ",int64_t);\n")
     layout = "degree" if degree_layout else "path"
     degree_name = "" if degree == 5 else f"_d{degree}"
     if directed:
         degree_name += "_directed"
+    if adjacent:
+        from .polynomial import _adjacent
+        source = _adjacent(source, c * paths)
+        degree_name += "_adjv1"
+    if fast_first:
+        degree_name += "_omgeom" if c == 128 else "_geom"
     return load_inline(name=f"ictc_periodic_live_{layout}_{xdim}_{odim}_{paths}_{tile}{degree_name}", cpp_sources=declaration,
         cuda_sources=source, functions=["live_first", "live_mixed"], extra_cflags=["-O3"], extra_cuda_cflags=["-O3"])
 
@@ -165,7 +187,8 @@ def prepare(spec, warps, tile):
     directed = spec.get("directed_edges", False)
     extension = _extension(plan["path_specs"], plan["xdim"], plan["odim"], plan["c"], plan["p"],
         tuple(plan["ooffset"].items()), tuple(plan["counts"].items()), projection["static_rows"],
-        projection["hdim"], projection["bdim"], tile, spec["live_gate_degree_layout"], degree, directed)
+        projection["hdim"], projection["bdim"], tile, spec["live_gate_degree_layout"], degree, directed,
+        spec.get("accelerated_training", False), adjacent=spec.get("adjacent", False))
     return prepare_forward(spec, warps, tile, degree, directed=directed), extension
 
 
@@ -247,6 +270,10 @@ class _Adjoint(torch.autograd.Function):
 
 def _forward(x, y, r, interval, table, unit, src, dst, ptr, incidences, spec):
     p = spec["plan"]
+    if spec.get("omat_primary") is not None and (x.size(1) == 128 or table.nbytes <= 64 << 20):
+        out = x.new_empty(x.size(0), p["odim"])
+        spec["omat_primary"].primal(x,y,r,interval,table,src,dst,ptr,incidences,out)
+        return out
     out = x.new_zeros(x.size(0), p["odim"])
     empty, hint = x.new_empty(0), src.new_empty(0)
     endpoints = (src,) if spec.get("directed_edges", False) else (src, dst)

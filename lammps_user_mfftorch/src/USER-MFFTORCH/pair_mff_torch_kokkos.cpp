@@ -2382,8 +2382,7 @@ bool PairMFFTorchKokkos<DeviceType>::retire_native_adjacency() {
 template <class DeviceType>
 int64_t PairMFFTorchKokkos<DeviceType>::set_periodic_topology() {
   if (!fold_mode_) return set_native_domain_topology();
-  const bool host_topology = periodic_hp_->prefers_host_topology();
-  if (host_topology) {
+  if (periodic_hp_->prefers_host_topology()) {
     // Retire the previous host graph before allocating its replacement. The
     // completed evaluation must no longer read its CPU or device tile views.
     Kokkos::fence();
@@ -2442,6 +2441,7 @@ int64_t PairMFFTorchKokkos<DeviceType>::set_periodic_topology() {
         }
       }, bonds);
 
+  const bool host_topology = periodic_hp_->select_periodic_host_topology(owned, bonds);
   torch::Tensor source, receiver, lattice;
   if (host_topology) {
     auto host_offsets = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), offsets);

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Bound whole-network inference by an exact, overlapping receptive field.
 
-Topology is retained on the host. Only the active tile, its complete message
-halo, and the assembled position/force fields reside on the accelerator.
+Topology is retained on the host. Native D2 may also retain the static page
+graphs on the accelerator when they fit alongside one active neural workspace.
 """
 
 from dataclasses import dataclass
@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from .periodic_graph import PeriodicGraph
+from .domain_page_cache import PageTopologyState, retire_page_geometry
 
 
 def _default_tile_bounds(backend):
@@ -139,6 +140,11 @@ class CapacityInference:
     This is a scheduling change, with no neighbor cap or change to weights.
     """
 
+    # A cache is owned by a single immutable graph plan, never by the model.
+    _page_states = None
+    _page_cache_hits = 0
+    native_page_budget = None
+
     def __init__(self, backend, graph, positions, *, tile_atoms=None,
                  max_tile_atoms=None):
         default_owners, default_limit = _default_tile_bounds(backend)
@@ -158,6 +164,12 @@ class CapacityInference:
         if not np.isfinite(xyz).all():
             raise ValueError("Tile preparation requires finite positions")
         self.backend = backend
+        if backend.kind == "ordinary" and getattr(backend, "native", None) is not None:
+            backend.native._c64_capacity_guard = True
+            backend.native._c64_spec = None
+            backend.native._c64_first = None
+            backend.native._ordinary_receiver_specs = {}
+            backend.native._ordinary_forward_specs = {}
         backend._capacity_bounded = True
         self.device = torch.device(backend.device)
         if self.device.type == "cuda" and self.device.index is None:
@@ -199,19 +211,27 @@ class CapacityInference:
                         for index in range(self.backend.depth))
                         if self.tiles and all(t.layer_atoms for t in self.tiles) else None),
                     atoms=self.graph.num_atoms, half_bonds=self.graph.num_bonds,
+                    topology_cache_entries=len(self._page_states or ()),
+                    topology_cache_hits=self._page_cache_hits,
                     halo_policy="complete message receptive field", dynamic_execution=True,
                     topology_backend=getattr(self, "topology_backend", "cpu"),
                     actual_explicit_adjoint=getattr(self, "last_explicit", None))
 
     @classmethod
     def from_half_bonds(cls, backend, graph, positions, gpu_source, gpu_receiver, gpu_lattice,
-                        *, tile_atoms=None, max_tile_atoms=None):
+                        *, tile_atoms=None, max_tile_atoms=None, page_budget=None):
         """Build exact CUDA tiles from device or bounded streamed host bonds."""
         from ..models.capacity_topology import build_tiles
 
         # Keep the established keyword names; native LAMMPS may now supply
         # contiguous CPU tensors to the same exact tiling implementation.
         source, receiver, lattice = gpu_source, gpu_receiver, gpu_lattice
+        if backend.kind == "ordinary" and getattr(backend, "native", None) is not None:
+            backend.native._c64_capacity_guard = True
+            backend.native._c64_spec = None
+            backend.native._c64_first = None
+            backend.native._ordinary_receiver_specs = {}
+            backend.native._ordinary_forward_specs = {}
         owners, limit = _default_tile_bounds(backend)
         owners = owners if tile_atoms is None else tile_atoms
         limit = limit if max_tile_atoms is None else max_tile_atoms
@@ -225,17 +245,37 @@ class CapacityInference:
         device = torch.device(backend.device)
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
+        # A refinement changes only a core's own two-hop closure. Tree keys
+        # preserve left-to-right scatter order across unequal split depths.
+        accepted = {}
+        keys = None
         while True:
             tiles, oversized = build_tiles(source, receiver, lattice,
                                            cores, graph.num_atoms, backend.depth, limit,
                                            layer_prefixes=layer_prefixes, device=device)
-            if not oversized:
-                break
             split = set(oversized)
+            if page_budget is not None:
+                # Check the realized first shell, complete halo and half bonds.
+                # A dense local region can exceed the pilot even at fixed N.
+                split.update(i for i in range(len(tiles))
+                             if i not in split and not page_budget.fits(tiles[i]))
+            if not split:
+                if accepted:
+                    accepted.update(zip(keys, tiles, strict=True))
+                    tiles = [accepted[key] for key in sorted(accepted)]
+                break
+            if page_budget is not None:
+                if keys is None:
+                    keys = [(index,) for index in range(len(cores))]
+                accepted.update((keys[i], tiles[i]) for i in range(len(tiles)) if i not in split)
+                keys = [keys[i]+(side,) for i in sorted(split) for side in (0, 1)]
+            # Drop rejected payloads before building their replacements.
+            del tiles
             refined = []
             for index, core in enumerate(cores):
                 if index not in split:
-                    refined.append(core)
+                    if page_budget is None:
+                        refined.append(core)
                 elif len(core) == 1:
                     raise ValueError("One atom's complete receptive field exceeds max_tile_atoms")
                 else:
@@ -246,6 +286,10 @@ class CapacityInference:
         result.device = device
         result.tile_atoms, result.max_tile_atoms = owners, limit
         result.tiles = tuple(_Tile(*tile) for tile in tiles)
+        if page_budget is not None:
+            result.native_page_budget = page_budget.finalize(tiles)
+            if result.native_page_budget["cache_enabled"]:
+                result._page_states = {}
         result.topology_backend = "cuda_streamed_host" if source.device.type == "cpu" else "cuda"
         backend._capacity_bounded = True
         return result
@@ -284,8 +328,15 @@ class CapacityInference:
         energy = torch.zeros(1, device=device, dtype=torch.float64)
         virial = torch.zeros((1, 3, 3), device=device, dtype=torch.float64) if stress else None
         gpu_cell = cell.to(device)
-        for tile in self.tiles:
-            ids = tile.nodes.to(device)
+        for index, tile in enumerate(self.tiles):
+            state = self._page_states.get(index) if self._page_states is not None else None
+            if state is not None:
+                state.restore(self.backend)
+                self.backend._capacity_active_tile = tile
+                self._page_cache_hits += 1
+                ids = state.ids
+            else:
+                ids = tile.nodes.to(device)
             if getattr(self.backend, "_capacity_active_tile", None) is not tile:
                 options = dict(capacity_layer_atoms=tile.layer_atoms) if tile.layer_atoms else {}
                 self.backend.set_topology(self.graph._numbers[tile.nodes].to(device),
@@ -293,18 +344,34 @@ class CapacityInference:
                     tile.receiver.to(device=device, dtype=torch.long), tile.lattice.to(device), tile.core,
                     **options)
                 self.backend._capacity_active_tile = tile
+            if self._page_states is not None and state is None:
+                self._page_states[index] = PageTopologyState.capture(self.backend, ids)
             local_positions = (positions.index_select(0, ids) if positions.device == device else
                                positions.index_select(0, tile.nodes).to(device))
             total, values, force, local_stress, explicit = self.backend.evaluate(
                 local_positions, gpu_cell, self.backend.graph._numbers, True, True, stress)
             self.last_explicit &= bool(explicit)
+            if self._page_states is not None:
+                retire_page_geometry(self.backend)
+                if not explicit:
+                    # A short-bond fallback has a different memory lifetime.
+                    self._page_states = None
+                    self.native_page_budget.update(cache_enabled=False, route="streamed",
+                                                   cache_disabled_reason="exact_fallback")
             energy.add_(total)
             atomic[ids[:tile.core]] = values[:tile.core]
             forces.index_add_(0, ids, force.double())
             if stress:
                 virial.add_(local_stress)
             # No tile-sized geometry/force output may survive the next activation.
-            del local_positions, values, force, local_stress, ids
+            del local_positions, values, force, local_stress, ids, state
+        if self.native_page_budget is not None and self._page_states is None:
+            # A streamed traversal always restarts at page zero. Do not pin
+            # the last GPU graph through Kokkos sorting or a neighbor rebuild.
+            reuse = self.backend._release_domain_plan(force=True)
+            if reuse is not None:
+                self.backend._capacity_reuse = reuse
+            self.backend._capacity_active_tile = None
         result = dict(energy=energy, atomic_energy=atomic, forces=forces.float())
         if stress:
             result["stress"] = virial

@@ -33,9 +33,12 @@ class KokkosPeriodicHP:
         from ..models.fp32_policy import strict_fp32
         from ..hp.inference_policy import execution_profile as resolve_profile
 
+        if torch.is_autocast_enabled("cuda"):
+            raise ValueError("FP32 inference requires CUDA autocast disabled")
         strict_fp32()
         self._native_host_topology = False
         self._native_capacity_budget = None
+        self._auto_complete_admission = None
         self._native_allocator_handoff = None
         # Only a new native bridge negotiates the integer control protocol.
         # Standalone callbacks and older native binaries keep their old ABI.
@@ -67,6 +70,11 @@ class KokkosPeriodicHP:
                 feature_exchange=feature_exchange,
                 receiver_workspace=receiver_workspace, channel_projection=channel_projection,
                 execution_profile="speed", omat_options=omat_options)
+            if inner.kind == "ordinary" and inner.native is not None:
+                inner.native._c64_capacity_guard = True
+                from ..hp.auto_messages import enabled
+
+                inner.native._auto_messages_enabled = enabled(self.requested_execution_profile)
             from ..hp.capacity import _default_tile_bounds
 
             owners, limit = _default_tile_bounds(inner)
@@ -93,12 +101,21 @@ class KokkosPeriodicHP:
             # All ranks, including empty owners, select from the same model
             # metadata before the first collective. D2/foundation plans retain
             # their existing scheduler. Unsupported rolling schemas use prefix.
+            schedule_request = (os.environ.get("HPX_CAPACITY_MULTILAYER_SCHEDULE", "auto")
+                                if capacity_multilayer_schedule is None else capacity_multilayer_schedule)
+            self._capacity_schedule_request = schedule_request
             self.capacity_multilayer_schedule, self.capacity_schedule_reason = multilayer_schedule(
-                inner, self.capacity_topology, capacity_multilayer_schedule)
+                inner, self.capacity_topology, schedule_request)
             storage_schedule = self.capacity_multilayer_schedule if inner.depth >= 3 else "owner_pages"
             self._capacity_state_request = (os.environ.get("HPX_CAPACITY_STATE_STORAGE", "auto")
                                             if capacity_state_storage is None else capacity_state_storage)
             self.capacity_state_storage = checkpoint_storage(storage_schedule, capacity_state_storage)
+            auto_single = (
+                self._layered_capacity and not self._domain_capacity and not self._capacity_bounds_explicit
+                and self.requested_execution_profile == schedule_request == self._capacity_state_request == "auto")
+            self._auto_single_rolling = auto_single and self.capacity_multilayer_schedule == "layer_rolling"
+            self._auto_wide_prefix = (auto_single and self.capacity_multilayer_schedule == "prefix"
+                                      and getattr(inner.native, "channels", 0) > 128)
             self._capacity_options = capacity_options(distributed=self._domain_capacity,
                 topology=self.capacity_topology, schedule=self.capacity_multilayer_schedule,
                 storage=self.capacity_state_storage)
@@ -132,13 +149,18 @@ class KokkosPeriodicHP:
         self.feature_exchange = feature_exchange
         self.exchange = None
         elements = list(dict.fromkeys(z for z in atomic_numbers_by_type if z))
+        self._capacity_elements = len(elements)
         self.plan, self.native, self.graph = None, None, None
         self._mh1_plan = None
         if self.kind == "ordinary":
+            from ..models.periodic.frozen_first_exchange import restore_exchange_table
+            from ..models.periodic.ordinary_zbl import unwrap_zbl
+
             wrapper = LAMMPS_MLIAP_MFF.from_checkpoint(
                 checkpoint, [chemical_symbols[z] for z in elements], device=device,
                 operator_plan="checkpoint").wrapper
-            core = wrapper.model.eval().requires_grad_(False)
+            core, zbl_config = unwrap_zbl(wrapper.model)
+            core = core.eval().requires_grad_(False)
             core.skip_input_validation = True
             core.preserve_edge_order = True
             configure_model(core, policy="generated", layout="fused_pack", species_schedule="indexed",
@@ -152,10 +174,12 @@ class KokkosPeriodicHP:
                                     and self.channel_projection not in ("legacy", "triton"))
             self.plan = prepare_periodic(core, lower=self.lower, intervals=768, degree=3,
                                          native_inference=True, degree_workspace=degree_workspace,
-                                         channel_projection=self.channel_projection)
+                                         channel_projection=self.channel_projection,
+                                         ordinary_zbl=zbl_config)
             self.native = self.plan._native_inference
             self.native.receiver_workspace = receiver_workspace
             self.depth = len(core.interactions)
+            restore_exchange_table(self.plan, feature_exchange)
             self.exchange_widths = ([self.native.first_map.output_size] if self.depth == 2 else
                                     [mapping.output_size for mapping in self.native.linear_ups])
             radius = core.max_radius
@@ -217,6 +241,10 @@ class KokkosPeriodicHP:
             self._mh1_plan = None
         elif self.native is not None:
             self.native._host_schedule = None
+            self.native._c64_spec = None
+            self.native._c64_first = None
+            self.native._ordinary_receiver_specs = {}
+            self.native._ordinary_forward_specs = {}
             # A short-bond exact call can retain its full graph through
             # stress/species caches. Retire those before returning to pages.
             plan = self.plan
@@ -272,6 +300,9 @@ class KokkosPeriodicHP:
         thread before graph/page allocations and their memory-budget query.
         """
         self._native_host_topology = self.prefers_host_topology()
+        # Native D>=3 single-rank calls export device topology even in auto.
+        self._native_single_rolling = self.__dict__.get("_auto_single_rolling", False)
+        self._native_wide_prefix = self.__dict__.get("_auto_wide_prefix", False)
         inner = self.__dict__.get("_capacity_backend")
         if inner is not None:
             default_incidence = "stable" if self.__dict__.get("kind") == "mh1" else "torch"
@@ -310,6 +341,8 @@ class KokkosPeriodicHP:
                 or not (self.depth == 2 or self.__dict__.get("_native_multilayer_boundary", False))
                 or self._domain_capacity and not self.__dict__.get("_native_capacity_control", False)):
             return
+        self._native_single_direct = None
+        self._auto_complete_admission = None
         self._capacity_plan = self._capacity_pending = None
         self.graph = None
         self._domain_topology_dirty = True
@@ -327,6 +360,48 @@ class KokkosPeriodicHP:
                 plan._virial_cache = None
                 plan._packed_species_rows_cache = None
                 plan = getattr(plan, "_direct_plan", None)
+
+    def select_native_periodic_topology(self, atoms, half_bonds):
+        """Choose the export placement from the complete native neighbor list.
+
+        The bridge calls this after retiring the old graph and counting all
+        skin-list half bonds, but before allocating their host/device payload.
+        Only a budgeted single-rank ordinary D2 auto graph can bypass pages.
+        Every rebuild redoes admission; explicit page bounds and MPI are inert.
+        """
+        self._native_single_direct = None
+        if not (self.requested_execution_profile == "auto"
+                and self.execution_profile == "capacity" and self.kind == "ordinary"
+                and self.depth == 2 and self.device.type == "cuda"
+                and self.__dict__.get("_native_host_topology", False)
+                and not self._domain_capacity and self.capacity_topology == "cuda"
+                and not self._capacity_bounds_explicit):
+            return True
+        mode = os.environ.get("HPX_NATIVE_SINGLE_DIRECT", "1")
+        if mode not in ("0", "1"):
+            raise ValueError("HPX_NATIVE_SINGLE_DIRECT must be 0 or 1")
+        if mode == "0":
+            return True
+        if type(atoms) is not int or type(half_bonds) is not int or atoms < 1 or half_bonds < 0:
+            raise ValueError("Native topology counts must be positive atoms and nonnegative half bonds")
+        inner = self._capacity_backend
+        if self.graph is not None or inner.graph is not None:
+            # No admission against an incompletely retired preceding graph.
+            return True
+        from ..hp.native_ordinary_pages import native_ordinary_pages
+
+        budget = native_ordinary_pages(inner, atoms=atoms, edges=half_bonds,
+            nominal_owners=self.capacity_tile_atoms, nominal_limit=self.capacity_max_tile_atoms)
+        if budget is None or not budget.diagnostics["direct_block_admitted"]:
+            return True
+        self._native_single_direct = (atoms, half_bonds)
+        self._native_capacity_budget = dict(budget.diagnostics, route="direct",
+            tiles=1, topology_storage="device", topology_backend="cuda_native_direct",
+            planned_peak_bytes=budget.diagnostics["direct_peak_bytes"], cache_enabled=False)
+        if os.environ.get("MFF_DEBUG_BUNDLE") is not None:
+            print("[HPX_NATIVE_SINGLE_DIRECT] " + json.dumps(self._native_capacity_budget),
+                  file=sys.stderr, flush=True)
+        return False
 
     def configure_native_adjacency_retirement(self, adjacency_bytes, native_rows, rank=0):
         """Accept a native-exclusive adjacency lease without changing routing.
@@ -432,6 +507,13 @@ class KokkosPeriodicHP:
 
     @torch.no_grad()
     def set_topology(self, numbers, source, receiver, lattice, owned_count=-1, *, capacity_layer_atoms=None):
+        if torch.is_autocast_enabled("cuda"):
+            raise ValueError("FP32 inference requires CUDA autocast disabled")
+        self._auto_complete_admission = None
+        if self.execution_profile == "speed" and self.kind == "ordinary" and self.native is not None:
+            self.native._c64_spec = self.native._c64_first = None
+            self.native._ordinary_receiver_specs = {}
+            self.native._ordinary_forward_specs = {}
         if owned_count < -1 or owned_count > numbers.numel():
             raise ValueError("Invalid local atom count")
         if capacity_layer_atoms is not None:
@@ -447,16 +529,31 @@ class KokkosPeriodicHP:
             if not self._domain_capacity and owned_count not in (-1, numbers.numel()):
                 raise ValueError("Capacity inference requires a complete single-rank graph")
             self._capacity_owned_count = numbers.numel() if owned_count < 0 else owned_count
+            direct = self.__dict__.get("_native_single_direct")
+            if direct is not None:
+                if (direct != (numbers.numel(), source.numel())
+                        or any(value.device != self.device for value in (numbers, source, receiver, lattice))):
+                    raise ValueError("Native direct topology differs from its admitted device graph")
+                inner = self._capacity_backend
+                inner._capacity_bounded = False
+                inner.set_topology(numbers, source, receiver, lattice, owned_count)
+                self.graph = inner.graph
+                self._capacity_plan = self._capacity_pending = None
+                return
             if self._domain_capacity and self.capacity_topology != "cuda":
                 raise ValueError("Distributed capacity currently requires CUDA topology construction")
             self._capacity_plan = self._capacity_pending = None
             self._domain_topology_dirty = True
+            if not self._domain_capacity and self.kind == "ordinary" and self.depth >= 3:
+                self._native_capacity_budget = None
             # A rebuild must not retain the previous tile's graph/workspace
             # beside the new graph. Preserve only fitted immutable banks.
             inner = self._capacity_backend
             if (self.capacity_topology == "cuda" and
                     (self.__dict__.get("_native_host_topology", False) and source.device.type == "cpu"
-                     or self._uses_native_domain_budget())):
+                     or self._uses_native_domain_budget()
+                     or self.requested_execution_profile == "auto" and not self._domain_capacity
+                        and self.kind == "ordinary" and self.depth >= 3)):
                 reuse = inner._release_domain_plan(force=True)
                 if reuse is not None:
                     inner._capacity_reuse = reuse
@@ -510,6 +607,14 @@ class KokkosPeriodicHP:
             if graph._pointer is not None:
                 graph._message_pointer = owned_pointer(graph._pointer, graph._owned_nodes)
             self.exchange = DomainExchange(self.feature_exchange, graph._owned_nodes)
+        # Preserve -1 versus an explicit all-owner count across species binds.
+        # The latter can still be a bounded page without any halo atoms.
+        graph._topology_owned_count = owned_count
+        graph._frozen_local = (
+            self.feature_exchange is None and self.owned_mask is None
+            and capacity_layer_atoms is None
+            and (owned_count < 0 or not getattr(self, "_capacity_bounded", False))
+        )
         self.graph = graph
         offsets = torch.tensor([self.offsets[z] for z in graph._species],
                                device=numbers.device, dtype=torch.float64)
@@ -539,6 +644,7 @@ class KokkosPeriodicHP:
                 edge_index=torch.stack((src, dst)),
                 shifts=torch.zeros(src.numel(), 3, device=graph.device, dtype=torch.float64))
             data["owned_nodes"] = getattr(graph, "_owned_nodes", graph.num_atoms)
+            data["_frozen_local"] = graph._frozen_local
             if capacity_layer_atoms is not None:
                 data["_capacity_layer_atoms"] = tuple(capacity_layer_atoms)
             self._mh1_plan = make_hpx_mh1(self.model, data, half, min_bond_A=self.lower,
@@ -940,14 +1046,69 @@ class KokkosPeriodicHP:
         return self.evaluate(positions, cell, numbers, total_energy, atomic_energy, stress,
                              _page_device_output=True)
 
+    def _handoff_single_rank_allocator(self, device):
+        """Preserve the native rebuild reserve on both admitted and paged calls."""
+        self._native_allocator_handoff = None
+        if self.__dict__.get("_native_capacity_budget") is None:
+            return
+        from ..hp.native_allocator_handoff import native_allocator_handoff
+
+        debug = os.environ.get("MFF_DEBUG_BUNDLE") is not None
+        self._native_allocator_handoff = native_allocator_handoff(
+            device, self._native_capacity_budget, kind=self.kind, depth=self.depth,
+            execution_profile=self.execution_profile,
+            native_host_topology=self.__dict__.get("_native_host_topology", False),
+            distributed=self._domain_capacity, topology_backend=self.capacity_topology,
+            bounds_explicit=self.__dict__.get("_capacity_bounds_explicit", True), debug=debug)
+        if debug and self._native_allocator_handoff is not None:
+            print("[HPX_NATIVE_ALLOCATOR_HANDOFF] " + json.dumps(self._native_allocator_handoff),
+                  file=sys.stderr, flush=True)
+
+    def _auto_complete_bounds(self, *, nodes, edges, owners, limit):
+        """Admit a complete multilayer call without changing nominal page limits.
+
+        Retain the controller and its identity boundary. Explicit schedules,
+        MPI, two-layer fallbacks and rejected complete graphs keep their
+        existing page policy. The budget charges every backward workspace.
+        """
+        if (self.requested_execution_profile != "auto" or self.execution_profile != "capacity"
+                or self.kind != "ordinary"
+                or self.depth < 3 or self._domain_capacity or self.device.type != "cuda"
+                or self.capacity_topology != "cuda" or self._capacity_bounds_explicit
+                or self.__dict__.get("_capacity_schedule_request") != "auto"
+                or self._capacity_state_request != "auto"
+                or self.__dict__.get("_native_capacity_budget") is not None
+                or not self._capacity_backend.native._auto_messages_enabled
+                or nodes <= owners and nodes <= limit):
+            return owners, limit
+        from ..hp.auto_complete import complete_admission
+
+        info = complete_admission(self._capacity_backend, nodes=nodes, edges=edges)
+        if info is None:
+            return owners, limit
+        selected = (nodes, max(limit, nodes)) if info["admitted"] else (owners, limit)
+        self._auto_complete_admission = dict(info, previous_tile_atoms=owners,
+            previous_max_tile_atoms=limit, selected_tile_atoms=selected[0], selected_max_tile_atoms=selected[1])
+        return selected
+
     @torch.no_grad()
     def evaluate(self, positions, cell, numbers, total_energy, atomic_energy, stress,
                  *, _page_device_output=False):
+        if torch.is_autocast_enabled("cuda"):
+            raise ValueError("FP32 inference requires CUDA autocast disabled")
         if _page_device_output and (self.execution_profile != "speed"
                 or self.kind not in ("ordinary", "omat")
                 or not getattr(self.feature_exchange, "capacity_page_device_output", False)):
             raise RuntimeError("Device page outputs require an internal ordinary/OMat owner page")
         if self.execution_profile == "capacity":
+            if self.__dict__.get("_native_single_direct") is not None:
+                result = self._capacity_backend.evaluate(
+                    positions, cell, numbers, total_energy, atomic_energy, stress)
+                # A live species change may rebind the inner graph without a
+                # native neighbor rebuild. Do not retain the preceding CSR.
+                self.graph = self._capacity_backend.graph
+                self._handoff_single_rank_allocator(positions.device)
+                return result
             from ..hp.capacity import CapacityInference
 
             if not torch.equal(numbers.cpu(), self.graph._numbers):
@@ -981,12 +1142,29 @@ class KokkosPeriodicHP:
                         options["distributed"] = self._domain_capacity
                     topology = (self._capacity_pending if negotiated else
                                 tuple(value.to(self.device) for value in self._capacity_pending))
+                    owners = self._domain_tile_atoms if negotiated else self.capacity_tile_atoms
+                    limit = self._domain_max_tile_atoms if negotiated else self.capacity_max_tile_atoms
+                    if self.__dict__.get("_native_single_rolling", False) and self.device.type == "cuda":
+                        from ..hp.multilayer_capacity_budget import single_rank_rolling_bounds
+
+                        owners, limit, self._native_capacity_budget = single_rank_rolling_bounds(
+                            self._capacity_backend, nodes=self._capacity_owned_count,
+                            edges=topology[0].numel(), owners=owners, limit=limit)
+                    elif self.__dict__.get("_native_wide_prefix", False) and self.device.type == "cuda":
+                        from ..hp.multilayer_capacity_budget import single_rank_prefix_bounds
+
+                        owners, limit, budget = single_rank_prefix_bounds(
+                            self._capacity_backend, nodes=self._capacity_owned_count,
+                            edges=topology[0].numel(), owners=owners, limit=limit)
+                        self._native_capacity_budget = None if budget is None else budget.diagnostics
+                        if budget is not None:
+                            options["page_budget"] = budget
+                    owners, limit = self._auto_complete_bounds(
+                        nodes=self.graph.num_atoms, edges=topology[0].numel(), owners=owners, limit=limit)
                     self._capacity_plan = scheduler(self._capacity_backend,self.graph,positions,*topology,
                         owned=self._capacity_owned_count,
                         callback=self.feature_exchange if self._domain_capacity else lambda values, adjoint: values,
-                        tile_atoms=self._domain_tile_atoms if negotiated else self.capacity_tile_atoms,
-                        max_tile_atoms=self._domain_max_tile_atoms if negotiated else self.capacity_max_tile_atoms,
-                        **options)
+                        tile_atoms=owners, max_tile_atoms=limit, **options)
                     self._capacity_pending = None
                     if self.depth >= 3:
                         self._select_multilayer_host_workspace()
@@ -998,29 +1176,44 @@ class KokkosPeriodicHP:
                         topology = tuple(value.to(self.device) for value in topology)
                     tile_atoms, max_tile_atoms = self.capacity_tile_atoms, self.capacity_max_tile_atoms
                     self._native_capacity_budget = None
+                    page_options = {}
                     if (self.__dict__.get("_native_host_topology", False)
                             and not self.__dict__.get("_capacity_bounds_explicit", True)):
-                        from ..hp.native_capacity_budget import native_capacity_bounds
+                        # Sample after native arrays are live and the previous
+                        # graph has retired. Never feed back effective bounds.
+                        host_bonds = all(value.device.type == "cpu" for value in topology)
+                        budget = None
+                        if self.depth == 2 and self.device.type == "cuda" and host_bonds:
+                            if self.kind == "ordinary":
+                                from ..hp.native_ordinary_pages import native_ordinary_pages as select
+                            else:
+                                from ..hp.native_foundation_pages import native_foundation_pages as select
 
-                        # Native/Kokkos arrays already occupy the device here.
-                        # Start from nominal bounds on every rebuild, adding
-                        # back reusable allocator cache rather than shrinking
-                        # pages cumulatively as that cache fills.
-                        tile_atoms, max_tile_atoms, self._native_capacity_budget = native_capacity_bounds(
-                            tile_atoms, max_tile_atoms, num_atoms=int(positions.shape[0]),
-                            device=self.device, kind=self.kind, depth=self.depth,
-                            execution_profile=self.execution_profile, native_host_topology=True,
-                            distributed=self._domain_capacity,
-                            host_bonds=all(value.device.type == "cpu" for value in topology),
-                            topology_backend=self.capacity_topology)
-                        if (self._native_capacity_budget is not None
-                                and os.environ.get("MFF_DEBUG_BUNDLE") is not None):
-                            print("[HPX_NATIVE_CAPACITY_BUDGET] " + json.dumps(self._native_capacity_budget),
-                                  file=sys.stderr, flush=True)
+                            budget = select(self._capacity_backend, atoms=int(positions.shape[0]),
+                                            edges=topology[0].numel(), nominal_owners=tile_atoms,
+                                            nominal_limit=max_tile_atoms)
+                        if budget is not None:
+                            tile_atoms, max_tile_atoms = budget.owners, budget.limit
+                            page_options["page_budget"] = budget
+                        elif self.kind in ("omat", "mh1"):
+                            from ..hp.native_capacity_budget import native_capacity_bounds
+
+                            tile_atoms, max_tile_atoms, self._native_capacity_budget = native_capacity_bounds(
+                                tile_atoms, max_tile_atoms, num_atoms=int(positions.shape[0]),
+                                device=self.device, kind=self.kind, depth=self.depth,
+                                execution_profile=self.execution_profile, native_host_topology=True,
+                                distributed=self._domain_capacity, host_bonds=host_bonds,
+                                topology_backend=self.capacity_topology)
                     self._capacity_plan = CapacityInference.from_half_bonds(
                         self._capacity_backend, self.graph, positions,
                         *topology,
-                        tile_atoms=tile_atoms, max_tile_atoms=max_tile_atoms)
+                        tile_atoms=tile_atoms, max_tile_atoms=max_tile_atoms, **page_options)
+                    if page_options:
+                        self._native_capacity_budget = self._capacity_plan.native_page_budget
+                    if (self._native_capacity_budget is not None
+                            and os.environ.get("MFF_DEBUG_BUNDLE") is not None):
+                        print("[HPX_NATIVE_CAPACITY_BUDGET] " + json.dumps(self._native_capacity_budget),
+                              file=sys.stderr, flush=True)
                     self._capacity_pending = None
                     # Page metadata is independent of the uploaded scratch.
                     # Retire it before the first neural page.
@@ -1032,6 +1225,8 @@ class KokkosPeriodicHP:
                     info = self._capacity_plan.diagnostics()
                     if self.__dict__.get("_native_capacity_budget") is not None:
                         info["native_capacity_budget"] = self._native_capacity_budget
+                    if self._auto_complete_admission is not None:
+                        info["auto_complete_admission"] = self._auto_complete_admission
                     print("[USER-MFFTORCH] execution plan " + json.dumps(info),
                           file=sys.stderr, flush=True)
             if self._domain_capacity or self._layered_capacity:
@@ -1044,36 +1239,33 @@ class KokkosPeriodicHP:
                 return result
             result = self._capacity_plan(positions, cell, stress=stress)
             torch.cuda.current_stream(positions.device).synchronize()
-            self._native_allocator_handoff = None
-            if self.__dict__.get("_native_capacity_budget") is not None:
-                from ..hp.native_allocator_handoff import native_allocator_handoff
-
-                debug = os.environ.get("MFF_DEBUG_BUNDLE") is not None
-                self._native_allocator_handoff = native_allocator_handoff(
-                    positions.device, self._native_capacity_budget, kind=self.kind, depth=self.depth,
-                    execution_profile=self.execution_profile,
-                    native_host_topology=self.__dict__.get("_native_host_topology", False),
-                    distributed=self._domain_capacity, topology_backend=self.capacity_topology,
-                    bounds_explicit=self.__dict__.get("_capacity_bounds_explicit", True), debug=debug)
-                if debug and self._native_allocator_handoff is not None:
-                    print("[HPX_NATIVE_ALLOCATOR_HANDOFF] " + json.dumps(self._native_allocator_handoff),
-                          file=sys.stderr, flush=True)
+            self._handoff_single_rank_allocator(positions.device)
             return (result["energy"].item() if total_energy else 0.,
                     result["atomic_energy"] if atomic_energy else None,
                     result["forces"], result.get("stress"), self._capacity_plan.last_explicit)
         graph = self.graph
         if not torch.equal(numbers, graph._numbers):
-            count = -1 if self.owned_mask is None else int(self.owned_mask.sum())
+            count = getattr(graph, "_topology_owned_count", None)
+            if count is None:
+                count = -1 if self.owned_mask is None else int(self.owned_mask.sum())
             prefixes = getattr(graph, "_capacity_layer_atoms", None)
             options = dict(capacity_layer_atoms=prefixes) if prefixes is not None else {}
             self.set_topology(numbers, graph._source, graph._receiver, graph._lattice, count, **options)
             graph = self.graph
         if self.kind == "ordinary":
             elements, _ = self.plan._validate(graph, positions, cell)
+            if not graph.num_bonds:
+                self.native._c64_spec = None
+                self.native._c64_first = None
+                self.native._ordinary_receiver_specs = {}
+                self.native._ordinary_forward_specs = {}
             exchange = getattr(graph, "_capacity_exchange", self.exchange)
-            result = (self.native.evaluate_device(graph, positions, cell, graph._native_model_types(elements),
-                stress=stress, owned_mask=self.owned_mask, feature_exchange=exchange)
-                if graph.num_bonds else None)
+            from ..hp.auto_messages import message_scope
+
+            with message_scope(self, graph, exchange, stress=stress):
+                result = (self.native.evaluate_device(graph, positions, cell, graph._native_model_types(elements),
+                    stress=stress, owned_mask=self.owned_mask, feature_exchange=exchange)
+                    if graph.num_bonds else None)
             explicit = result is not None
             if result is None:
                 result = self.plan._direct_inference().energy_and_forces(

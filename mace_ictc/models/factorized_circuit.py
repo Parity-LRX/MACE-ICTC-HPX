@@ -51,7 +51,7 @@ def _generate(pair, final, size, compact_adjoints=False, species_banked=False,ba
         input_indices = [f"n*C*{size}+{offset}*C+c*{width}+{j}"
                          for offset, width in zip(input_offsets, input_widths) for j in range(width)]
         for j in range(size):
-            emit(f"u{j}=tl.load(X+(row*{size}+{j} if PACKED else {input_indices[j]}),valid,0.)")
+            emit(f"u{j}=tl.load(X+((n*{size}+{j})*C+c if PACKED==2 else (row*{size}+{j} if PACKED else {input_indices[j]})),valid,0.)")
         for i in range(size):
             emit(f"x{i}="+_sum(f"{_literal(q[j][i])}*u{j}" for j in range(size) if q[j][i]!=0.))
     emit(f"x{size}=tl.full((BLOCK,),1.,tl.float32)")
@@ -61,7 +61,7 @@ def _generate(pair, final, size, compact_adjoints=False, species_banked=False,ba
             emit(f"h{i}=tl.load(H+(n*{size}+{i})*C+c,valid,0.)",2)
     else:
         for j in range(size):
-            emit(f"hu{j}=tl.load(H+(row*{size}+{j} if PACKED else {input_indices[j]}),valid,0.)",2)
+            emit(f"hu{j}=tl.load(H+((n*{size}+{j})*C+c if PACKED==2 else (row*{size}+{j} if PACKED else {input_indices[j]})),valid,0.)",2)
         for i in range(size):
             emit(f"h{i}="+_sum(f"{_literal(q[j][i])}*hu{j}" for j in range(size) if q[j][i]!=0.),2)
     emit(f"h{size}=tl.full((BLOCK,),0.,tl.float32)",2)
@@ -204,7 +204,7 @@ def _generate(pair, final, size, compact_adjoints=False, species_banked=False,ba
     else:
         for i in range(size):
             value=_sum(f"{_literal(q[i][j])}*d{j}" for j in range(size) if q[i][j]!=0.)
-            emit(f"tl.store(Y+(row*{size}+{i} if PACKED else {input_indices[i]}),{value},valid)",2)
+            emit(f"tl.store(Y+((n*{size}+{i})*C+c if PACKED==2 else (row*{size}+{i} if PACKED else {input_indices[i]})),{value},valid)",2)
     emit("else:")
     for path in range(p):emit(f"tl.store(Y+({path}*N+n)*C+c,b{path},valid)",2)
     return "\n".join(lines)+"\n"
@@ -271,8 +271,11 @@ def _raw(x,a,plan,mode=0,g=None,hx=None,ha=None,idx=None,_packed=None):
     if mode==2:
         if idx is not None:
             from .species_circuit import reduce_bank
-            return reduce_bank(out,idx,a.shape[0])
+            return reduce_bank(out,idx,a.shape[0],
+                               accelerated=plan.get("training_execution", "auto") != "legacy")
         return out.sum(1).T.contiguous()
+    if mode == 1 and plan.get("component_input_grad", False):
+        return out.transpose(1,2)
     return out.transpose(1,2).contiguous()
 
 

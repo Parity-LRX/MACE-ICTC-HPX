@@ -14,6 +14,11 @@ from .half_bonds import HalfBonds
 __all__ = ["prepare_mh1_inference", "load_foundation_checkpoint"]
 
 
+def _require_autocast_disabled():
+    if torch.is_autocast_enabled("cuda"):
+        raise ValueError("Frozen MH-1 inference requires CUDA autocast disabled")
+
+
 class _PreparedMH1:
     def __init__(self, plan, atomic_energy):
         self._plan = plan
@@ -23,6 +28,7 @@ class _PreparedMH1:
     @torch.enable_grad()
     def __call__(self, positions=None, *, owned_mask=None):
         """Return total FP64 energy and FP32 Cartesian forces for the supplied positions."""
+        _require_autocast_disabled()
         strict_fp32()
         if positions is not None:
             expected = self._plan.positions
@@ -42,6 +48,7 @@ class _PreparedMH1:
         Reverse ghost communication belongs to the caller. With stress=True,
         virial_derivative is unnormalized and uses a symmetric strain.
         """
+        _require_autocast_disabled()
         strict_fp32()
         if positions is not None:
             expected = self._plan.positions
@@ -75,6 +82,7 @@ def prepare_mh1_inference(model, graph, *, head="omat_pbe", device=None, min_bon
     applies to the force adjoint, including large graphs; no precision-mode
     argument or size-dependent reduced-precision path is exposed.
     """
+    _require_autocast_disabled()
     from ._schedule import make_hpx_mh1
 
     positions = graph["positions"]

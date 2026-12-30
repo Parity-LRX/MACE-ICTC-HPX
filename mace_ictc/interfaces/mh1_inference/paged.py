@@ -19,6 +19,7 @@ from mace_ictc.models.generated_csr_forward import forward as csr_forward, topol
 from mace_ictc.models.indexing import wide_offsets
 from ..ghost_features import node_buffer, project_owned, owned_pointer
 from ..layer_prefix import layer_atoms, atomic_terms, scale_adjoint
+from ..frozen_policy import plan_call
 
 
 @triton.jit
@@ -102,7 +103,7 @@ def _table_modules(module):
 
 
 class _PairRadial:
-    def __init__(self, model, convolution, pairs, *, intervals, lower, full):
+    def __init__(self, model, convolution, pairs, *, intervals, lower, full, host=False):
         self.intervals = intervals
         self.lower = lower
         self.r_max = float(model.native.r_max)
@@ -121,9 +122,14 @@ class _PairRadial:
         uniform = torch.linspace(lower, self.r_max, intervals + 1, device=device, dtype=torch.float64)
         numbers = model.native.atomic_numbers
         attrs = torch.eye(len(numbers), device=device, dtype=torch.float64)
-        pieces = []
+        # Build directly into the final bank. In particular a host-backed
+        # bank never has a full-sized allocation on the device.
+        self.coefficients = torch.empty(
+            (pairs.numel(), intervals, 6, self.width), dtype=torch.float32,
+            device="cpu" if host else device)
         dr = 1 / self.scale
-        for keys in pairs.split(4):
+        for begin in range(0, pairs.numel(), 4):
+            keys = pairs[begin:begin + 4]
             s, t = (keys // len(numbers)).repeat_interleave(intervals + 1), (keys % len(numbers)).repeat_interleave(intervals + 1)
             ids = torch.stack((s, t))
             left, right = source[s], target[t]
@@ -155,8 +161,8 @@ class _PairRadial:
             d = 10*delta - 4*slope + 0.5*bend
             e = -15*delta + 7*slope - bend
             f = 6*delta - 3*slope + 0.5*bend
-            pieces.append(torch.stack((a, b, c, d, e, f), dim=2).float())
-        self.coefficients = torch.cat(pieces).contiguous()
+            self.coefficients[begin:begin + len(keys)].copy_(
+                torch.stack((a, b, c, d, e, f), dim=2).float())
 
     def evaluate(self, radius, key, *, backward=False):
         edges = radius.numel()
@@ -174,6 +180,14 @@ class _PairRadial:
             derivative[:boundary].view(edges, width), derivative[boundary:].view(edges, 1))
 
 
+def _pair_ids(species, src, dst, elements):
+    # Keys use the checkpoint's type IDs in directed order, including halo
+    # senders. Rebuild the inverse on every bind even if the key set repeats.
+    keys = species[src] * elements + species[dst]
+    pairs, inverse = torch.unique(keys, sorted=True, return_inverse=True)
+    return pairs, inverse.int()
+
+
 class _Graph:
     def __init__(self, graph, half, species, elements, chunk):
         self.src, self.dst = graph["edge_index"]
@@ -183,9 +197,9 @@ class _Graph:
         self.page = chunk
         self.owned_nodes = graph.get("owned_nodes", species.numel())
         self.layer_atoms = layer_atoms(graph, species.numel())
-        numbers = species[self.src] * elements + species[self.dst]
-        self.pairs, pair_index = torch.unique(numbers, sorted=True, return_inverse=True)
-        self.pair_index = pair_index.int()
+        pair_data = graph.get("_mh1_pairs")
+        self.pairs, self.pair_index = (pair_data if pair_data is not None else
+                                      _pair_ids(species, self.src, self.dst, elements))
         self.csr = topology(self.dst, species.numel(), with_order_hint=True)
         self.csr = (owned_pointer(self.csr[0], self.owned_nodes), self.csr[1], self.dst.new_ones(1))
         self.odd_components = torch.tensor([False] + [True]*3 + [False]*5 + [True]*7,
@@ -218,7 +232,8 @@ class _Graph:
 
 
 class _Layer:
-    def __init__(self, model, convolution, graph, intervals, min_distance, full=False, radial=None):
+    def __init__(self, model, convolution, graph, intervals, min_distance, full=False, radial=None,
+                 host=False):
         self.full = full and bool(intervals)
         self.convolution = convolution
         self.graph = graph
@@ -226,7 +241,8 @@ class _Layer:
         self.embedding = model.native.radial_embedding
         self.atomic_numbers = model.native.atomic_numbers
         self.radial = (radial if radial is not None else
-                       _PairRadial(model, convolution, graph.pairs, intervals=intervals, lower=min_distance, full=self.full)
+                       _PairRadial(model, convolution, graph.pairs, intervals=intervals,
+                                   lower=min_distance, full=self.full, host=host)
                        if intervals else None)
         self.weight = convolution.tp.weight.detach()
         self.gate = convolution.projection[-1].weight.detach()
@@ -401,8 +417,9 @@ class _NodeUpdate(torch.autograd.Function):
         ctx.save_for_backward(*inputs)
         feature_end = None
         energies = node_buffer(message, (message.size(0),), stage, dtype=torch.float64)
+        evaluator = getattr(stage, "frozen_vjp", stage).evaluate
         for sl in stage.slices():
-            feature, energy = stage.evaluate(*(x[sl] for x in inputs), sl)
+            feature, energy = evaluator(*(x[sl] for x in inputs), sl)
             if feature_end is None:
                 feature_end = node_buffer(feature, (message.size(0), feature.size(1)), stage)
             feature_end[sl].copy_(feature)
@@ -415,6 +432,16 @@ class _NodeUpdate(torch.autograd.Function):
         needed = ctx.needs_input_grad[:4]
         gradients = [node_buffer(x, x.shape, ctx.stage) if flag else None for x,flag in zip(saved, needed)]
         for sl in ctx.stage.slices():
+            if hasattr(ctx.stage, "frozen_vjp"):
+                if torch.is_grad_enabled():
+                    raise RuntimeError("Frozen node fusion supports inference first derivatives")
+                _, result = ctx.stage.frozen_vjp.vjp(*(x[sl] for x in saved), sl, needed,
+                    None if dfeatures is None else dfeatures[sl], None if denergy is None else denergy[sl])
+                for dest, value in zip(gradients, result, strict=True):
+                    if dest is not None:
+                        dest[sl].zero_() if value is None else dest[sl].copy_(value)
+                del result
+                continue
             with torch.enable_grad():
                 local = [x[sl].detach().requires_grad_(flag) for x,flag in zip(saved, needed)]
                 values = ctx.stage.evaluate(*local, sl)
@@ -440,6 +467,14 @@ class _LastEnergy(torch.autograd.Function):
         gradients = [node_buffer(x, x.shape, stage) if flag else None for x, flag in zip(inputs, needed)]
         energies = node_buffer(message, (message.size(0),), stage, dtype=torch.float64)
         for sl in stage.slices():
+            if hasattr(stage, "frozen_vjp"):
+                energy, result = stage.frozen_vjp.vjp(*(x[sl] for x in inputs), sl, needed, last=True)
+                energies[sl].copy_(energy)
+                for dst, value in zip(gradients, result, strict=True):
+                    if dst is not None:
+                        dst[sl].zero_() if value is None else dst[sl].copy_(value)
+                del energy, result
+                continue
             with torch.enable_grad():
                 local = [x[sl].detach().requires_grad_(flag) for x, flag in zip(inputs, needed)]
                 _, energy = stage.evaluate(*local, sl)
@@ -471,11 +506,22 @@ class _LastEnergy(torch.autograd.Function):
         return *(scale_adjoint(g, grad) for g in ctx.saved_tensors), None
 
 
+def _reuse_bank(reuse, model, intervals, lower, full, pairs, host):
+    if (reuse is None or reuse.model is not model or reuse.intervals != intervals
+            or reuse.r_min != lower or not torch.equal(reuse.graph.pairs, pairs)):
+        return False
+    device = torch.device("cpu") if host else pairs.device
+    return all(bool(layer.full) == bool(full) and layer.radial is not None
+               and layer.radial.coefficients.device == device for layer in reuse.layers)
+
+
 class PagedMH1:
-    def __init__(self, model, graph, half, *, chunk, intervals, node_page, full, lower=DEFAULT_RADIAL_LOWER_A, reuse=None):
+    def __init__(self, model, graph, half, *, chunk, intervals, node_page, full,
+                 lower=DEFAULT_RADIAL_LOWER_A, reuse=None, host=False):
         self.model = model
         self.positions = graph["positions"]
-        self.graph = _Graph(graph, half, graph["node_attrs"].argmax(1),
+        species = graph.get("_mh1_species")
+        self.graph = _Graph(graph, half, graph["node_attrs"].argmax(1) if species is None else species,
                             len(model.native.atomic_numbers), chunk)
         self.species = self.graph.species
         self.attrs = graph["node_attrs"]
@@ -490,19 +536,29 @@ class PagedMH1:
         self.node_stages = [_NodeStage(model, layer_graphs[index], self.attrs, self.heads, node_page, index)
                             for index in range(len(model.convolutions))]
         self.r_min = lower
-        reusable = (reuse is not None and reuse.model is model and reuse.intervals == intervals
-                    and reuse.r_min == lower and bool(reuse.layers[0].full) == bool(full)
-                    and torch.equal(reuse.graph.pairs, self.graph.pairs))
+        reusable = _reuse_bank(reuse, model, intervals, lower, full, self.graph.pairs, host)
         self.layers = [_Layer(model, layer, layer_graphs[index], intervals, lower, full,
-                              reuse.layers[index].radial if reusable else None)
+                              reuse.layers[index].radial if reusable else None, host=host)
                        for index, layer in enumerate(model.convolutions)]
         self.intervals = intervals
         self.exact_layers = ([_Layer(model, layer, layer_graphs[index], 0, lower)
                               for index, layer in enumerate(model.convolutions)]
                              if intervals else self.layers)
+        self.blocked_spline = False
+        banks = [layer.radial.coefficients for layer in self.layers if layer.radial is not None]
+        self.radial_storage = dict(active_pairs=self.graph.pairs.numel(),
+                                   host_bytes=sum(t.nbytes for t in banks if not t.is_cuda),
+                                   device_bytes=sum(t.nbytes for t in banks if t.is_cuda),
+                                   workspace_bytes=0, reused=reusable)
 
+    @plan_call
     def __call__(self, positions=None, *, owned_mask=None, stress=False, return_details=False,
                  feature_exchange=None):
+        from . import _require_autocast_disabled
+        from ...models.fp32_policy import strict_fp32
+
+        _require_autocast_disabled()
+        strict_fp32()
         model = self.model
         native = model.native
         g = self.graph

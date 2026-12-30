@@ -107,6 +107,18 @@ stress = details['virial_derivative'] / volume
 
 冻结推理使用 FP32 节点矩阵与 FP64 能量累加，动态发射 CUDA 内核。默认路径不启用 CUDA Graph、TF32 或 BF16 补偿。训练不复用冻结推理表作为可训练权重的替代。
 
+`radial_bank='auto'` 支持完整元素库内的任意组合，按当前图实际占用的有序元素对准备系数。调度结合每层边数、前缀内元素对和可用显存，选择完整投影表、分块投影或原紧凑边计算。投影块借用原门控工作区，紧凑表仅在设备额度不足时放到主机。`HPX_MH1_PAIR_CACHE_BYTES` 可显式设置紧凑缓存上限，初始默认额度为 512 MiB；未显式设置时，大表可按实际设备余量留在 GPU。`HPX_MH1_PAIR_BLOCK_BYTES` 设置投影块上限，通常为 128 MiB。兼容双层 MH-1 的完整本地图可借用原门控值及其伴随的临时额度，避免多元素表将节点融合切回通用执行。扩大的块只覆盖实际占用的中心元素行，且不超过原门控工作区。显式块上限、真实所有权页及 halo 保留原规则。低层计划的内部字段 `inference._plan.radial_storage` 记录实际路径、元素对数及主机、设备和投影工作区字节数。元素或邻居改变后重新准备图，不能按元素数量相同而复用旧拓扑。
+
+合格的完整本地图使用设备分块表时，默认仅投影当前帧命中的“元素对、径向区间”组合。索引、紧凑系数和投影结果共用原临时空间；每次扫描重建占用列表，并将少量区间前缀读回主机。区间过密或工作区不足时，自动使用原完整区间投影。`HPX_MH1_OCCUPIED_CELLS=0` 可独立关闭区间压缩，保留节点融合和接收端伴随优化。`radial_storage.occupied_projection_eligible` 只表示该计划可以使用此布局，实际每步仍按当前坐标选择。
+
+兼容 MH-1 布局的完整本地图默认启用冻结节点、层间投影及读出融合，Python `auto` 与 `speed` 使用同一套内核。节点融合也覆盖完整本地图的紧凑径向表；真实的所有权页、halo 和交换计划保留原调度。默认不会改动训练模型或训练计算图。
+
+完整投影表默认以 10,752 行准备节点页，分块投影保留原 1,024 行页。可选节点激活缓存上限为 1,792 MiB，并在扣除原整网工作区和返回预留后自动缩小。完整本地图的向量系数包上限为 768 MiB，也受实际设备余量约束；不满足时保留原系数布局。`radial_storage.vector_pack_bytes` 单独记录向量副本的实际字节数。
+
+合格的双层完整本地图超过原 64 MiB 边信息打包上限时，可在 CUDA 块内按原接收邻居顺序即时组装边信息并共享几何量，无需新增整图边缓存。此路径复用向量径向表和原节点融合；所有权页、MPI 及不满足索引或布局条件的图保留原算子。`HPX_MH1_SPLINE_ARCS=0` 同时关闭原打包和这项块内共享优化。
+
+`HPX_PRETRAINED_FUSION=0` 关闭自动融合配置，原有显式低层开关继续生效。`HPX_MH1_NODE_PAGE`、`HPX_MH1_NODE_CACHE_BYTES` 和 `HPX_MH1_SPLINE_PACK_BYTES` 可分别覆盖完整本地图的节点行数、激活缓存和向量包额度。选项在准备时按计划保存，不修改进程环境。`prepare_inference(...).diagnostics()['frozen_fusion']` 给出实际节点算子、层间融合及系数布局，不能仅用 `schedule='direct'` 判断融合是否生效。
+
 ## 5. 能量/力微调
 
 以下示例为一个带 `REF_energy` 和 `REF_forces` 的结构。能量单位为 eV，力为 eV/Å；目标总能量需与 checkpoint 的 E0、head、scale/shift 定义一致。
@@ -178,11 +190,11 @@ prepared = training_model.prepare_training_graph(
 
 底层 `prepare_mh1_training` 还暴露 `tabulate_radial=False` 以直接计算径向基底；这是该函数的参数，不是 `FoundationTrainHP.prepare_training_graph` 的额外关键字。
 
-推理和表路径训练的默认 `min_bond_A` 为 `0.05` Å。准备计划时可显式传入其他正下界，例如 `min_bond_A=0.5`。短于所选下界的键使用原始径向公式。
+从 `0.2.17.dev16` 起，推理和表路径训练的默认 `min_bond_A` 为 `0.05` Å。准备计划时显式传入 `min_bond_A=0.5` 可使用旧下界；短于所选下界的键保留原始径向回退。
 
-MH-1 训练默认融合密度归一化、残差相加及其一阶/混合二阶伴随，并分别计算径向网络的 FP64 值、斜率和曲率线性映射，避免为反传保留拼接副本。元素数量和原子数量不改变这两项默认调度；完整元素库、canonical 参数和 checkpoint 格式保持一致。每一步仍从当前参数计算学习到的径向系数。
+从 `0.2.17.dev15` 起，MH-1 训练默认融合密度归一化、残差相加及其一阶/混合二阶伴随，并分别计算径向网络的 FP64 值、斜率和曲率线性映射，避免为反传保留拼接副本。元素数量和原子数量不改变这两项默认调度；完整元素库、canonical 参数和 checkpoint 格式保持一致。每一步仍从当前参数计算学习到的径向系数。
 
-通过 `FoundationTrainingConfig` 可以独立切换这两项调度。下面使用原生归一化和拼接线性映射：
+通过 `FoundationTrainingConfig` 可以独立切换这两项调度。下面恢复此前的归一化和拼接线性实现，供诊断或既有流程复现：
 
 ```python
 from mace_ictc.interfaces.foundation_training import FoundationTrainingConfig
@@ -194,6 +206,10 @@ prepared = training_model.prepare_training_graph(mace_batch)
 ```
 
 默认值分别为 `density_normalization='fused'` 和 `radial_linear_schedule='split'`。这两个选项属于训练模型配置，不是 `prepare_training_graph` 的关键字。归一化的分母仍由当前 density、alpha 和 beta 计算，保留这些量的参数梯度；能量（含 ZBL）仍以 FP64 累加。新内核按当前 CUDA 设备编译，不绑定 A100 的 SM 编号。
+
+`FoundationTrainingConfig(training_execution='auto')` 默认对适用的 MH-1 层使用按角阶排列的节点融合与训练伴随调度，保留全部元素和 heads。`training_execution='legacy'` 切回此前节点、径向坐标与伴随实现。节点排列和参数归约元数据随当前训练图重建，学习到的线性权重、径向系数和 SC 权重每步仍由当前 canonical 参数计算。两种实现都支持能量与力损失的完整参数梯度。
+
+自动训练路径还会在兼容的双层结构中合并相邻线性映射，每次 forward 从当前参数重建组合矩阵。大径向表可通过相邻五次多项式共用中心结点的值、斜率和曲率，减少投影行和驻留系数；完整五次项和原插值下界仍保留。SC 的能量与力损失参数贡献可在同一生成内核中归约。完整参数、heads 和 checkpoint 格式不变，`training_execution='legacy'` 仍可切回此前实现。
 
 ## 7. 保存与恢复微调
 

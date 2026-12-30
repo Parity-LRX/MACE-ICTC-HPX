@@ -80,6 +80,10 @@ class _RankTransport:
 
 
 class _PageExchange:
+    @property
+    def capacity_physical_terms(self):
+        return self.phase == "last"
+
     capacity_page_device_output = True
 
     def __init__(self, owner):
@@ -206,6 +210,10 @@ class _BoundaryPageExchange:
 
     capacity_boundary_prefix = True
     capacity_last_only = False
+
+    @property
+    def capacity_physical_terms(self):
+        return self.phase == "last"
 
     def __init__(self, owner):
         self.owner = weakref.proxy(owner)

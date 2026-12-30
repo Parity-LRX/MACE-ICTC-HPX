@@ -151,7 +151,7 @@ class _CheckpointTransfer:
         return output
 
 
-def _validate_layer_checkpoint_backend(backend):
+def _validate_layer_checkpoint_backend(backend, *, wide_prefix=False):
     """Check every stage before page preparation or the first F boundary.
 
     No model/tensor arithmetic is performed here. The existing frozen model
@@ -161,7 +161,12 @@ def _validate_layer_checkpoint_backend(backend):
     if backend.kind != "ordinary" or backend.native is None or backend.plan is None:
         raise ValueError("layer_checkpoint requires an already eligible ordinary frozen backend")
     native, model, depth = backend.native, backend.plan.model, backend.depth
-    if depth < 3 or native.channels not in (64, 128) or native.degree != 3:
+    # A single-GPU prefix reuses the shape checks for its working set.
+    # This does not qualify wider operators for rolling checkpoints or MPI.
+    if wide_prefix:
+        if depth < 3 or type(native.channels) is not int or native.channels <= 128 or native.degree != 3:
+            raise ValueError("Wide prefix budgeting requires ordinary C>128 hidden-L3 D>=3")
+    elif depth < 3 or native.channels not in (64, 128) or native.degree != 3:
         raise ValueError("layer_checkpoint requires ordinary C64/C128 hidden-L3 D>=3 native inference")
     if model.num_interaction != depth:
         raise ValueError("Checkpoint depth D must equal the backbone's num_interaction")
@@ -176,8 +181,15 @@ def _validate_layer_checkpoint_backend(backend):
         raise ValueError("Checkpoint stages must have length D and all boundary/readout groups length D-1")
     if any(product.target_lmax != 3 for product in model.products[:-1]) or model.products[-1].target_lmax != 0:
         raise ValueError("Checkpoint states require hidden L3 at every earlier layer and a scalar final product")
+    zbl = getattr(backend.plan, "_ordinary_zbl", None)
+    if zbl is not None:
+        from ..models.periodic.ordinary_zbl import OrdinaryZBL
+
+        if type(zbl) is not OrdinaryZBL or getattr(native, "_ordinary_zbl", None) is not zbl:
+            raise ValueError("Checkpoint pages require the qualified ordinary ZBL snapshot")
     if (model.long_range_module is not None or model.dispersion is not None
-            or getattr(model, "zbl_enabled", False) or getattr(model, "pair_repulsion", False)
+            or (getattr(model, "zbl_enabled", False) and zbl is None)
+            or getattr(model, "pair_repulsion", False)
             or any(spec.get("auxiliary") is not None for spec in native.specs)):
         raise ValueError("layer_checkpoint cannot omit an auxiliary, repulsion or nonstandard energy term")
     # PureCartesianICTDFix.forward uses head 0 for ALL intermediate readouts,

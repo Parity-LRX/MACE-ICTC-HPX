@@ -17,8 +17,13 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
                      fp64_scalar_product=False, native_inference=False, channel_projection="auto",
                      degree_workspace=False, first_message_schedule=None,
                      species_linear_schedule=None, fp64_training=None,
-                     fp64_first_projection=None):
+                     fp64_first_projection=None, ordinary_zbl=None, training_execution="auto",
+                     _training_frame=False):
     """Prepare a half-bond schedule for a short-range HP backbone.
+
+    For live training, training_execution="auto" uses the accelerated
+    direct, degree-major schedule when compatible. "legacy" restores the
+    original training kernels, species packing and contraction reductions.
 
     Inference evaluates the original radial network by default. Setting
     degree or intervals requests the interpolated inference schedule.
@@ -62,12 +67,38 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
     to a 0.05-Angstrom lower interpolation bound.
     fp64_first_projection may separately keep first-moment channel maps in
     FP32 while retaining FP64 geometry and radial preparation.
+    A known ZBLRepulsionWrapper is preserved as an independent FP64 pair
+    contribution after the backbone scale and shift. ordinary_zbl accepts
+    the same configuration when the unwrapped backbone is passed directly.
     """
     from ..models.operator_plans import generated_plan_unavailable
     from ..models.pure_cartesian_ictd_fix import ICTDResidualInteractionBlock, PureCartesianICTDFix, _Normalize2MomSiLU
+    from ..models.zbl import ZBLConfig, ZBLRepulsionWrapper
+
+    inherited_zbl = None
+    if isinstance(model, ZBLRepulsionWrapper):
+        from ..models.periodic.ordinary_zbl import unwrap_zbl
+
+        model, inherited_zbl = unwrap_zbl(model)
+    if ordinary_zbl is not None:
+        if inherited_zbl is not None:
+            raise ValueError("Specify ordinary ZBL through either the wrapper or the plan, once")
+        if not isinstance(ordinary_zbl, ZBLConfig):
+            raise TypeError("ordinary_zbl must be a ZBLConfig")
+        from ..models.periodic.ordinary_zbl import _snapshot
+
+        ordinary_zbl = _snapshot(ordinary_zbl)
+        if not ordinary_zbl.enabled:
+            ordinary_zbl = None
+    else:
+        ordinary_zbl = inherited_zbl
 
     if torch.is_inference_mode_enabled():
         raise ValueError("Prepare the force plan with grad or no_grad enabled")
+    if training_execution not in ("auto", "legacy"):
+        raise ValueError("training_execution must be auto or legacy")
+    if not training and training_execution != "auto":
+        raise ValueError("training_execution requires training=True")
     if first_message_schedule is None:
         first_message_schedule = "direct" if training else "moments"
     if species_linear_schedule is None:
@@ -88,6 +119,9 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
         raise ValueError("fp64_first_projection requires training=True")
     if type(model) is not PureCartesianICTDFix:
         raise ValueError("Prepare the periodic schedule on the short-range HP backbone")
+    if ordinary_zbl is not None and (not isfinite(float(model.max_radius))
+                                    or ordinary_zbl.outer_cutoff > float(model.max_radius)):
+        raise ValueError("ZBL outer cutoff must not exceed the finite backbone cutoff")
     reasons = generated_plan_unavailable(model, training=training)
     if reasons:
         raise ValueError(". ".join(reasons))
@@ -212,9 +246,15 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
         fp64_first_projection = fp64_training
     pack_channel_tail = (use_native and model.channels > 32 and model.channels % 32 == 1
                          and getenv("ICTC_HP_PACK_ADJOINT_TAIL") == "1")
+    accelerated = (training and training_execution == "auto" and training_workspace == "default"
+                   and joint_adjoint and adjoint_layout == "degree" and first_message_schedule == "direct")
+    fast_frame = (_training_frame and accelerated and fp64_training and capability == (8,0)
+                  and model.channels == 64 and model.ictd_fix_edge_lmax == 3
+                  and len(model.interactions) == 2 and model.interactions[1].input_lmax == 1
+                  and (degree, intervals) in ((5,128), (3,768),(3,1536)) and species_linear_schedule == "batched")
     common = {"fp64_inference": fp64_inference, "fused_interpolation": fused_interpolation,
               "fp64_training": fp64_training, "fp64_first_projection": fp64_first_projection,
-              "fused_bond_geometry": not training and not fp64_inference,
+              "fused_bond_geometry": (accelerated and fp64_training) or (not training and not fp64_inference),
               "channel_tile": tile}
     if training:
         radial = live_radial.prepare(model, lower=lower, intervals=intervals, degree=degree,
@@ -226,7 +266,9 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
         )
         if training_workspace == "bounded" and not joint_available:
             raise ValueError("Bounded workspace requires PyTorch graph-task adjoints")
-        common.update(live_gate_degree=degree, live_gate_shards=8,
+        common.update(live_gate_degree=degree, live_gate_shards=8, accelerated_training=accelerated,
+                      fast_frame=fast_frame and joint_available,
+                      training_execution=training_execution,
                       live_gate_degree_layout=adjoint_layout == "degree", joint_adjoint=joint_available,
                       bounded_training_workspace=training_workspace == "bounded")
     else:
@@ -251,10 +293,21 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
         projection = projection_plan(tp, tp._get_bond_projectors(sample.device, sample.dtype), sample.device, sample.dtype)
         if projection["keys"] != degrees:
             raise ValueError("Later interactions must use every harmonic degree")
+        # For Ada's C64, Lh=1, Le=3 bilayer, one receiver traversal can
+        # accumulate all 40 angular components without spilling. Keeping
+        # those paths together avoids reloading each bond's topology,
+        # harmonics and polynomial coordinates for separate path groups.
+        # Other devices and architectures retain the existing schedule.
+        accumulator_limit = 48 if (fast_frame and joint_available) or (
+            use_native and not training and not exact and capability == (8, 9)
+            and model.channels == 64 and model.ictd_fix_edge_lmax == 3
+            and len(model.interactions) == 2 and layer.input_lmax == 1
+        ) else 24
         layout = dict(_plan(tp, range(layer.input_lmax + 1), sample.device, True),
-                      inference_degree_layout=True, csr_accumulator_limit=24)
+                      inference_degree_layout=True, csr_accumulator_limit=accumulator_limit)
         spec = dict(common, plan=layout, projection=projection)
         if training:
+            layout["accelerated_training"] = accelerated
             spec["live_gate_extensions"] = live_message.prepare(spec, 1, tile)
         else:
             spec["unit"] = torch.ones_like(tp.weight).contiguous()
@@ -276,9 +329,11 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
         projection = projection_plan(tp, tp._get_bond_projectors(sample.device, sample.dtype), sample.device, sample.dtype)
         layout = dict(_plan(tp, (0,), sample.device, True), inference_degree_layout=True, csr_accumulator_limit=24)
         first_message_spec = dict(common, plan=layout, projection=projection)
+        layout["accelerated_training"] = accelerated
         first_message_spec["live_gate_extensions"] = live_message.prepare(first_message_spec, 1, tile)
     plan = PeriodicPlan(model, training, radial, tuple(specs), tuple(first_specs), odd, sample.device,
-                        first_message_spec=first_message_spec, species_linear_schedule=species_linear_schedule)
+                        first_message_spec=first_message_spec, species_linear_schedule=species_linear_schedule,
+                        ordinary_zbl=ordinary_zbl)
     if use_native:
         from ..models.periodic.frozen_inference import prepare
 
@@ -293,14 +348,19 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
 class PeriodicPlan:
     """Prepared schedule for one backbone. Use :func:`prepare_periodic`."""
 
+    _ordinary_zbl = None
+    _ordinary_zbl_config = None
+
     def __init__(self, model, training, radial, specs, first_specs, odd, device, *,
-                 first_message_spec=None, species_linear_schedule="grouped"):
+                 first_message_spec=None, species_linear_schedule="grouped", ordinary_zbl=None):
         self.model = model
         self.training = training
         self._radial = radial
         self._message_specs = specs
         # Common settings are also available to the single-message diagnostics.
         self._spec = specs[0]
+        self.training_execution = self._spec.get("training_execution")
+        self._accelerated_training = self._spec.get("accelerated_training", False)
         self._first_specs = first_specs
         self._odd = odd
         self._device = device
@@ -312,6 +372,12 @@ class PeriodicPlan:
         self._species_linear_schedule = species_linear_schedule
         self._packed_species_rows_cache = None
         self._virial_cache = None
+        self._ordinary_zbl_config = ordinary_zbl
+        self._ordinary_zbl = None
+        if ordinary_zbl is not None:
+            from ..models.periodic.ordinary_zbl import OrdinaryZBL
+
+            self._ordinary_zbl = OrdinaryZBL(model.atomic_numbers, ordinary_zbl, device)
 
     def _parameter_versions(self):
         buffers = (self.model.energy_output_scale, self.model.energy_output_shift, self.model.mace_first_layer_sc0)
@@ -338,7 +404,8 @@ class PeriodicPlan:
             cached = self._packed_species_rows_cache
             if cached is None or cached[0] is not rows:
                 from ..models.packed_species import PackedSpeciesRows
-                cached = rows, PackedSpeciesRows(rows, graph.num_atoms)
+                cached = rows, PackedSpeciesRows(rows, graph.num_atoms, accelerated=self._accelerated_training,
+                                                training_metadata=self._spec.get("fast_frame", False))
                 self._packed_species_rows_cache = cached
             rows = cached[1]
         return elements, rows
@@ -354,8 +421,11 @@ class PeriodicPlan:
         return None, self._exact_required(distance)
 
     def _exact_energy(self, graph, positions, cell):
-        return self.model(positions, graph._numbers, graph._batch, *graph._directed(), cell,
-                          _fp64_energy=True).reshape(-1)
+        atomic = self.model(positions, graph._numbers, graph._batch, *graph._directed(), cell,
+                            _fp64_energy=True).reshape(-1)
+        if self._ordinary_zbl is not None:
+            atomic = atomic + self._ordinary_zbl.torch_atomic(graph, self._bond_vectors(graph, positions, cell))
+        return atomic
 
     def _bond_vectors(self, graph, positions, cell):
         fp64 = self._spec["fp64_inference"] or self._spec["fp64_training"]
@@ -364,7 +434,8 @@ class PeriodicPlan:
     def _direct_inference(self):
         if self._direct_plan is None:
             self._direct_plan = prepare_periodic(self.model, bessel_basis=self._spec["bessel_basis"],
-                                                 fp64_scalar_product="scalar_product" in self._spec)
+                                                 fp64_scalar_product="scalar_product" in self._spec,
+                                                 ordinary_zbl=self._ordinary_zbl_config)
         return self._direct_plan
 
     def _large_dense_graph(self, graph):
@@ -479,11 +550,21 @@ class PeriodicPlan:
                                  fuse_angular=fused_interpolation)
 
         first_layer.selector_folded = selector is not None or frozen_selector is not None
+        if (self._accelerated_training and self._first_message_spec is not None and joint and not bounded
+                and self._first_message_spec["live_gate_degree_layout"]
+                and not self._bounded_workspace(graph, self._first_message_spec)
+                and getattr(rows, "layout", None) is not None):
+            from ..models.pure_cartesian_ictd_fix import ElementConditionedLinearSO3
+            if (not first.use_self_connection and type(first.message_selector) is ElementConditionedLinearSO3
+                    and first.message_selector.bias is None):
+                selector = first.message_selector
+                first_layer.selector_folded = True
 
         def later_message(node_features, layer, message_spec, receiver_scale):
             from ..interfaces.ghost_features import project_owned
 
-            x = project_owned(lambda values: linear_up_packed(values, layer.linear_up),
+            x = project_owned(lambda values: linear_up_packed(values, layer.linear_up,
+                                                             accelerated=self._accelerated_training),
                               node_features, feature_exchange)
             if not self.training:
                 if radial is None:
@@ -502,16 +583,49 @@ class PeriodicPlan:
             else:
                 message = live_message.Message
             out = message.apply(*args)
+            if layer is first and selector is not None:
+                if (self._spec.get("fast_frame") and joint and not bounded and out.size(0)>=8192
+                        and getattr(rows,"layout",None) is not None
+                        and out.shape == (x.size(0), len(weights)**2 * 64)
+                        and all(w.shape == (64,64) and selector.weights[str(l)].shape[1:] == (64,64)
+                                and message_spec["plan"]["counts"][l] == 1
+                                and message_spec["plan"]["ooffset"][l] == l*l*64
+                                for l,w in enumerate(weights))):
+                    from ..models.periodic.selector_packing import folded
+                    return folded(out,weights,selector,rows,first.avg_num_neighbors)
+                from ..models.packed_species import packed_species_linear
+                from ..models.periodic.message_projection import _JoinDegrees
+                widths = tuple(w.size(1) * (2*l+1) * out.size(0) for l,w in enumerate(weights))
+                blocks = out.flatten().split(widths)
+                projected = []
+                for l,(flat,w) in enumerate(zip(blocks, weights)):
+                    features = flat.view(out.size(0), 2*l+1, w.size(1)).transpose(1,2)
+                    combined = (selector.weights[str(l)] @ w) / max(first.avg_num_neighbors,1e-8)
+                    value = packed_species_linear(features,combined,rows)
+                    projected.append(value.flatten(1))
+                return _JoinDegrees.apply(*projected)
+            if self._spec.get("fast_frame") and joint and not bounded and layer is not first and layer.use_self_connection:
+                weights=tuple(w/max(layer.avg_num_neighbors,1e-8) for w in weights)
             return ProjectMessage.apply(out, message_spec["plan"], *weights)
 
         messages = (first_layer, *(partial(later_message, layer=layer, message_spec=message_spec, receiver_scale=scale)
                                   for layer, message_spec, scale in zip(
                                       self.model.interactions[1:], self._message_specs, normalization[1:], strict=True)))
+        if self._spec.get("fast_frame") and joint and not bounded:
+            for callback,layer in zip(messages[1:],self.model.interactions[1:]):
+                callback.selector_folded=bool(layer.use_self_connection)
         atomic = self.model(positions, graph._numbers, graph._batch, None, None, None, cell,
                             _periodic_messages=messages, _periodic_species_rows=rows,
-                            _periodic_flat_contraction=bounded, _fp64_energy=True,
+                            _periodic_flat_contraction=bounded or self._accelerated_training, _fp64_energy=True,
+                            _periodic_training_execution=self.training_execution or "auto",
                             _periodic_scalar_product=spec.get("scalar_product")).reshape(-1)
-        return atomic if atomic_auxiliary is None else atomic + atomic_auxiliary
+        if atomic_auxiliary is not None:
+            atomic = atomic + atomic_auxiliary
+        if self._ordinary_zbl is not None and not (
+                self._accelerated_training and joint and distance.dtype == torch.float64 and distance.numel() > 8192
+                and bool((distance.detach().amin() > self._ordinary_zbl.outer * (1.+1.e-10)+1.e-10).item())):
+            atomic = atomic + self._ordinary_zbl.torch_atomic(graph, vectors)
+        return atomic
 
     def atomic_energy(self, graph: PeriodicGraph, positions, cell):
         """Return per-atom interaction energy for a reusable graph."""
@@ -546,6 +660,11 @@ class PeriodicPlan:
             raise ValueError("owned_mask must be a fixed [N] tensor")
         elements, rows = self._validate(graph, positions, cell)
         fused_interpolation = self._spec["fused_interpolation"]
+        if self._native_inference is not None and (not graph.num_bonds or cell.size(0) != 1):
+            self._native_inference._c64_spec = None
+            self._native_inference._c64_first = None
+            self._native_inference._ordinary_receiver_specs = {}
+            self._native_inference._ordinary_forward_specs = {}
         if self._native_inference is not None and cell.size(0) == 1 and graph.num_bonds:
             types = graph._native_model_types(elements)
             result = self._native_inference.evaluate(graph, positions, cell, types, stress=stress,

@@ -281,6 +281,19 @@ def _host_tiles_from_bonds(source, receiver, lattice, nodes, tile_nodes, tile_bo
     # linear and does not sort the complete E-edge graph into a host CSR.
     if not tile_nodes:
         return []
+    # Offsets for different pages are views of the same compacted chunks.
+    # Otherwise a few late pages can pin every chunk beside the dense tiles.
+    # For large streams give each page its own backing array so pieces.clear()
+    # below releases its offsets as soon as the page has been materialized.
+    if len(tile_nodes) > 1 and source.numel()*4 >= 1 << 30:
+        for pieces in tile_bonds:
+            if pieces:
+                grouped = np.concatenate([rows for _, rows in pieces])
+                start = 0
+                for i, (chunk, rows) in enumerate(pieces):
+                    pieces[i] = (chunk, grouped[start:start+rows.size])
+                    start += rows.size
+                del grouped, rows
     index_dtype = np.int32 if nodes < 2**31 else np.int64
     inverse = np.empty(nodes, dtype=index_dtype)
     source, receiver, lattice = source.numpy(), receiver.numpy(), lattice.numpy()

@@ -1,6 +1,6 @@
 # LAMMPS USER-MFFTORCH
 
-`USER-MFFTORCH` connects LAMMPS to ICTC-O3-HPX (**High Performance Extreme**).
+`USER-MFFTORCH` connects LAMMPS to MACE-ICTC-HPX (**High Performance Extreme**).
 The primary HPX route is `mff/torch/kk native_periodic`: it directly loads
 supported ordinary ICTC, MH-1 and OMat checkpoints using an embedded Python HPX
 runtime and Kokkos/CUDA data preparation. A separate LibTorch/AOTInductor route

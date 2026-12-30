@@ -97,6 +97,64 @@ def test_omat_pressure_uses_the_same_handoff_without_a_model(fake_cuda):
     assert fake_cuda.count("empty_cache") == 1
 
 
+@pytest.mark.parametrize("reserve", [None, True, 0, -1, "32", 1.5])
+def test_ordinary_missing_or_invalid_reserve_never_touches_cuda(fake_cuda, reserve):
+    info = dict(policy="native_ordinary_d2", native_return_reserve_bytes=reserve)
+    assert release(info=info, kind="ordinary") is None
+    assert fake_cuda == []
+
+
+@pytest.mark.parametrize("change", [
+    dict(distributed=True), dict(depth=3), dict(bounds_explicit=True),
+    dict(kind="mh1"), dict(native_host_topology=False), dict(execution_profile="speed"),
+])
+def test_ordinary_handoff_requires_current_eligible_plan(fake_cuda, change):
+    info = dict(policy="native_ordinary_d2", native_return_reserve_bytes=512 << 20)
+    assert release(info=info, **dict({"kind": "ordinary"}, **change)) is None
+    assert fake_cuda == []
+
+
+def test_ample_driver_space_skips_allocator_statistics(fake_cuda, monkeypatch):
+    import torch
+
+    info = dict(policy="native_ordinary_d2", native_return_reserve_bytes=512 << 20)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (512 << 20, 8 << 30))
+    assert release(info=info, kind="ordinary") is None
+    assert fake_cuda == []
+
+
+def test_ordinary_checks_live_pressure_and_reclaimable_cache_each_call(fake_cuda, monkeypatch):
+    import torch
+
+    mib = 1 << 20
+    info = dict(policy="native_ordinary_d2", native_return_reserve_bytes=512*mib)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (256*mib, 8192*mib))
+    snapshots = iter(CudaMemorySnapshot(free*mib, 8192*mib, (unused+512)*mib, 512*mib)
+                     for free, unused in [(512, 640), (256, 63), (256, 640), (864, 32)])
+    monkeypatch.setattr(handoff, "cuda_memory_snapshot", lambda _: next(snapshots))
+    assert release(info=info, kind="ordinary") is None
+    assert release(info=info, kind="ordinary") is None
+    assert fake_cuda == []
+    result = release(info=info, kind="ordinary", debug=True)
+    assert result["policy"] == "native_ordinary_allocator_handoff"
+    assert result["driver_free_bytes_before"] == 256*mib
+    assert result["driver_free_bytes_after"] == 864*mib
+    assert result["torch_reserved_unused_bytes"] == 640*mib
+    assert fake_cuda == [("enter", "cuda:0"), "empty_cache", ("exit", "cuda:0")]
+
+
+def test_domain_handoff_preserves_separate_policy_and_receipt(fake_cuda):
+    from mace_ictc.hp.domain_capacity_budget import domain_allocator_handoff
+
+    memory = CudaMemorySnapshot(10, 1024, 512, 64)
+    info = dict(policy="native_domain_available_bytes", native_return_reserve_bytes=128)
+    assert release(info=info, kind="ordinary") is None
+    result = domain_allocator_handoff("cuda:0", info, memory_snapshot=memory)
+    assert result["policy"] == "native_domain_allocator_handoff"
+    assert result["performed"] and result["torch_reserved_unused_bytes"] == 448
+    assert fake_cuda.count("empty_cache") == 1
+
+
 def test_unindexed_device_uses_current_device_and_restores_context(fake_cuda):
     assert release(device="cuda")["device"] == "cuda:3"
     assert fake_cuda == [("enter", "cuda:3"), "empty_cache", ("exit", "cuda:3")]

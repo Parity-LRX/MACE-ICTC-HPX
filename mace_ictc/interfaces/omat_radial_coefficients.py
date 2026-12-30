@@ -154,7 +154,7 @@ def hermite_coefficients(jets, lower, upper, inverse):
     return _HermiteCoefficients.apply(*jets, lower.contiguous(), upper.contiguous(), inverse.contiguous())
 
 
-def _bounded_pullback(jets, weight, lower, upper, inverse, gradient, chunk_cells, needs):
+def _bounded_pullback(jets, weight, lower, upper, inverse, gradient, chunk_cells, needs, tiles=None):
     # This is the original FP64 autograd chain order, with the wide gradient
     # promoted a page at a time. The inverse acts on the narrow hidden width.
     cells, width = lower.numel(), jets[0].size(1)
@@ -163,7 +163,19 @@ def _bounded_pullback(jets, weight, lower, upper, inverse, gradient, chunk_cells
     coefficients = _coefficients(jets, lower, upper, inverse) if needs[3] else None
     weight_gradient = torch.zeros_like(weight, dtype=torch.float64) if needs[3] else None
     promoted_weight = weight.double() if any(needs[:3]) else None
-    for start in range(0, cells, chunk_cells):
+    if tiles is not None and gradient.is_contiguous():
+        g = gradient.flatten(0,1)
+        if coefficient_gradient is not None:
+            tiles.gemm(g, promoted_weight.T.contiguous(), coefficient_gradient.flatten(0,1), 1)
+        if weight_gradient is not None:
+            partial = weight_gradient.new_empty(128, weight.size(0), width)
+            tiles.gemm(g, coefficients.flatten(0,1), partial, 2)
+            torch.sum(partial, dim=0, out=weight_gradient)
+            del partial
+        cells_for_pages = 0
+    else:
+        cells_for_pages = cells
+    for start in range(0, cells_for_pages, chunk_cells):
         stop = min(start+chunk_cells, cells)
         g = gradient[start:stop].double().flatten(0, 1)
         if coefficient_gradient is not None:
@@ -226,7 +238,7 @@ def _pullback(jets, weight, lower, upper, inverse, gradient, chunk_cells, needs,
 
 class _HermiteProjection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, value, slope, curve, weight, lower, upper, inverse, chunk_cells):
+    def forward(ctx, value, slope, curve, weight, lower, upper, inverse, chunk_cells, accelerated=False):
         jets = value, slope, curve
         cells, width = lower.numel(), value.size(1)
         # Original live inputs are saved, not casts created inside no-grad
@@ -237,6 +249,13 @@ class _HermiteProjection(torch.autograd.Function):
         output = torch.empty((cells, 6, weight.size(0)), device=value.device, dtype=weight.dtype)
         promoted_weight = weight.double()
         coefficients = _coefficients(jets, lower, upper, inverse)
+        ctx.tiles = None
+        if accelerated:
+            from .omat_projection_tiles import supported, extension
+            if supported(weight, cells, chunk_cells):
+                ctx.tiles = extension()
+                ctx.tiles.gemm(coefficients.flatten(0,1), promoted_weight.contiguous(), output.flatten(0,1), 0)
+                return output
         for start in range(0, cells, chunk_cells):
             stop = min(start + chunk_cells, cells)
             projected = F.linear(coefficients[start:stop], promoted_weight)
@@ -247,18 +266,18 @@ class _HermiteProjection(torch.autograd.Function):
     @staticmethod
     def backward(ctx, gradient):
         if gradient is None:
-            return (None,) * 8
+            return (None,) * len(ctx.needs_input_grad)
         value, slope, curve, weight, lower, upper, inverse = ctx.saved_tensors
         if not torch.is_grad_enabled() and value.is_cuda:
             result = _bounded_pullback((value, slope, curve), weight, lower, upper, inverse,
-                gradient, ctx.chunk_cells, ctx.needs_input_grad[:4])
+                gradient, ctx.chunk_cells, ctx.needs_input_grad[:4], ctx.tiles)
         else:
             result = _pullback((value, slope, curve), weight, lower, upper, inverse,
                 gradient, ctx.chunk_cells, ctx.needs_input_grad[:4], differentiable=torch.is_grad_enabled())
-        return *result, None, None, None, None
+        return (*result,) + (None,)*(len(ctx.needs_input_grad)-4)
 
 
-def hermite_project(jets, weight, lower, upper, inverse, *, chunk_bytes=DEFAULT_CHUNK_BYTES):
+def hermite_project(jets, weight, lower, upper, inverse, *, chunk_bytes=DEFAULT_CHUNK_BYTES, accelerated=False):
     """Construct current-forward projected coefficients with bounded scratch.
 
     FP64 jets and inverse preserve the existing OMat fitting arithmetic. The
@@ -284,4 +303,4 @@ def hermite_project(jets, weight, lower, upper, inverse, *, chunk_bytes=DEFAULT_
     if type(chunk_bytes) is not int or chunk_bytes < 1:
         raise ValueError("chunk_bytes must be a positive integer")
     chunk_cells = max(1, chunk_bytes // max(1, 6 * weight.size(0) * 8))
-    return _HermiteProjection.apply(*jets, weight, lower, upper, inverse, chunk_cells)
+    return _HermiteProjection.apply(*jets, weight, lower, upper, inverse, chunk_cells, accelerated)

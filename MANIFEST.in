@@ -11,6 +11,7 @@ prune artifacts
 prune test
 prune reports
 prune docs/legacy
+prune docs/development
 prune mace_ictc/bench
 prune mace_ictc/test
 prune .git

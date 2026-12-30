@@ -131,8 +131,10 @@ class ForceTrainer:
         periodic_bonds: bool = False,
         periodic_training_workspace: str = "default",
         periodic_training_intervals: int | None = None,
+        periodic_training_execution: str | None = None,
         periodic_first_message_schedule: str | None = None,
         periodic_species_linear_schedule: str | None = None,
+        periodic_training_degree: int | None = None,
         # plumbing
         train_sampler=None,
         log_interval: int = 10,
@@ -279,12 +281,20 @@ class ForceTrainer:
             "parameters" if self.operator_plan_info["selected"] == "generated" else "all"
         ) if backward_targets == "auto" else backward_targets
         self._periodic_plan = None
+        self._ordinary_spatial = False
+        self._frame_plan = None
         if not periodic_bonds and periodic_training_workspace != "default":
             raise ValueError("Periodic training workspace requires periodic bond training")
         if not periodic_bonds and periodic_training_intervals is not None:
             raise ValueError("Periodic training intervals require periodic bond training")
+        if periodic_training_degree is not None and (
+                not periodic_bonds or type(periodic_training_degree) is not int or periodic_training_degree not in (3,5)):
+            raise ValueError("Periodic training degree requires periodic bond training and a degree of 3 or 5")
+        if periodic_training_degree == 3 and periodic_training_intervals is None:
+            periodic_training_intervals = 1536
         if not periodic_bonds and (periodic_first_message_schedule is not None
-                                   or periodic_species_linear_schedule is not None):
+                                   or periodic_species_linear_schedule is not None
+                                   or periodic_training_execution is not None):
             raise ValueError("Periodic message and species-linear schedules require periodic bond training")
         if periodic_bonds:
             if self.train_makefx_compile or distributed or backward_targets == "all":
@@ -300,16 +310,23 @@ class ForceTrainer:
                 training_gate_schedule="recompute", mixed_channel_tile=64, radial_checkpoint=True,
             )
             self._periodic_plan = prepare_periodic(self.model, training=True,
-                intervals=periodic_training_intervals,
+                intervals=periodic_training_intervals, degree=periodic_training_degree,
                 training_workspace=periodic_training_workspace,
+                training_execution="auto" if periodic_training_execution is None else periodic_training_execution,
                 first_message_schedule=periodic_first_message_schedule,
                 species_linear_schedule=periodic_species_linear_schedule)
             self.operator_plan_info["periodic_bonds"] = True
             self.operator_plan_info["periodic_training_workspace"] = periodic_training_workspace
             self.operator_plan_info["periodic_training_intervals"] = periodic_training_intervals
+            self.operator_plan_info["periodic_training_execution"] = self._periodic_plan.training_execution
             self.operator_plan_info["periodic_first_message_schedule"] = (
                 "direct" if self._periodic_plan._first_message_spec is not None else "moments")
             self.operator_plan_info["periodic_species_linear_schedule"] = self._periodic_plan._species_linear_schedule
+            self.operator_plan_info["periodic_training_degree"] = self._periodic_plan._spec["live_gate_degree"]
+            if (periodic_training_workspace == "default"
+                    and self._periodic_plan.training_execution == "auto" and stress_weight == 0):
+                from mace_ictc.hp.training_frame import supports
+                self._ordinary_spatial = supports(self._periodic_plan)
             log.info("periodic training schedules: first_message=%s; species_linear=%s",
                      self.operator_plan_info["periodic_first_message_schedule"],
                      self.operator_plan_info["periodic_species_linear_schedule"])
@@ -1238,11 +1255,34 @@ class ForceTrainer:
         """Forward + force-autograd + energy/force loss. Mirrors the FSCETP baseline."""
         b = self._unpack(batch)
         periodic_graph = None
+        frame = None
         if self._periodic_plan is not None and self.model.training:
             from mace_ictc.hp import PeriodicGraph
-            periodic_graph = PeriodicGraph.from_directed(
-                batch[1], batch[2], b["edge_src"], b["edge_dst"], b["edge_shifts"], device=self.device
-            )
+            builder = (PeriodicGraph.from_training_directed
+                       if getattr(self._periodic_plan, "training_execution", "legacy") == "auto"
+                       else PeriodicGraph.from_directed)
+            inputs = batch[1], batch[2], b["edge_src"], b["edge_dst"], b["edge_shifts"]
+            if (training and self._ordinary_spatial and self._periodic_plan.training_execution=="auto"
+                    and self.c == 0 and b["cell"].shape == (1,3,3)
+                    and not (isinstance(b["extras"],dict) and b["extras"].get("atom_mask") is not None)):
+                from mace_ictc.hp.training_frame import directed, Frame
+                built = directed(self._periodic_plan, b["pos"], b["cell"], *inputs, device=self.device)
+                if isinstance(built, Frame):
+                    frame, periodic_graph = built, built.graph
+                    if self._frame_plan is None:
+                        from mace_ictc.hp import prepare_periodic
+                        base = self._periodic_plan
+                        self._frame_plan = prepare_periodic(base.model, training=True, _training_frame=True,
+                            degree=base._spec["live_gate_degree"], intervals=base._radial.intervals,
+                            lower=base._radial.lower, first_message_schedule="direct",
+                            species_linear_schedule=base._species_linear_schedule,
+                            fp64_training=base._spec["fp64_training"],
+                            fp64_first_projection=base._spec["fp64_first_projection"],
+                            ordinary_zbl=base._ordinary_zbl_config, training_execution=base.training_execution)
+                else:
+                    periodic_graph = built
+            else:
+                periodic_graph = builder(*inputs, device=self.device)
         pos, A, batch_idx = b["pos"], b["A"], b["batch_idx"]
         edge_src, edge_dst, edge_shifts, cell = b["edge_src"], b["edge_dst"], b["edge_shifts"], b["cell"]
         force_ref = b["force_ref"]
@@ -1351,8 +1391,11 @@ class ForceTrainer:
                 use_makefx = False
 
         if periodic_graph is not None:
-            result = self._periodic_plan.energy_and_forces(periodic_graph, pos, cell, stress=compute_stress,
-                                                          owned_mask=atom_mask, create_graph=training)
+            if frame is not None:
+                result = frame.evaluate(self._frame_plan, cell)
+            else:
+                result = self._periodic_plan.energy_and_forces(periodic_graph, pos, cell, stress=compute_stress,
+                                                              owned_mask=atom_mask, create_graph=training)
             E_mean = result["energy"] + E_offset_mol
             grad0 = -result["forces"]
         elif not use_makefx:

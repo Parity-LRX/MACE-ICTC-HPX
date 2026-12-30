@@ -565,8 +565,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Use eager CUDA half-bond force training with live radial coefficients and FP64 energy accumulation.")
     ap.add_argument("--periodic-training-workspace", choices=("default", "bounded"), default="default",
                     help="Bound message cotangent memory in later interactions on large periodic training graphs.")
+    ap.add_argument("--periodic-training-degree", type=int, choices=(3,5), default=None,
+                    help="Live radial interpolation degree for periodic bond training. Defaults to quintic.")
     ap.add_argument("--periodic-training-intervals", type=int,
-                    help="Number of quintic radial intervals for periodic bond training (default: 128).")
+                    help="Live radial intervals. Defaults to 128 for quintic and 1536 for cubic training.")
+    ap.add_argument("--periodic-training-execution", choices=("auto", "legacy"), default=None,
+                    help="Live periodic training implementation (default: auto). "
+                         "Use legacy to restore the previous training kernels. Requires --periodic-bonds.")
     ap.add_argument("--periodic-first-message", dest="periodic_first_message_schedule",
                     choices=("direct", "moments"), default=None,
                     help="First-layer periodic training schedule (default: direct half-bond messages). "
@@ -989,8 +994,10 @@ def main(argv=None):
     if args.periodic_bonds and (args.pad_edges_to_max or makefx_buckets is not None):
         raise ValueError("--periodic-bonds requires an unpadded bidirectional edge list")
     if not args.periodic_bonds and (args.periodic_first_message_schedule is not None
-                                    or args.periodic_species_linear_schedule is not None):
-        raise ValueError("--periodic-first-message and --periodic-species-linear require --periodic-bonds")
+                                    or args.periodic_training_degree is not None
+                                    or args.periodic_species_linear_schedule is not None
+                                    or args.periodic_training_execution is not None):
+        raise ValueError("Periodic training schedules require --periodic-bonds")
     nonlocal_physics_enabled = (
         args.long_range_mode != "none" or args.long_range_dispersion_mode != "none"
     )
@@ -1363,6 +1370,8 @@ def main(argv=None):
         periodic_bonds=args.periodic_bonds,
         periodic_training_workspace=args.periodic_training_workspace,
         periodic_training_intervals=args.periodic_training_intervals,
+        periodic_training_degree=args.periodic_training_degree,
+        periodic_training_execution=args.periodic_training_execution,
         periodic_first_message_schedule=args.periodic_first_message_schedule,
         periodic_species_linear_schedule=args.periodic_species_linear_schedule,
         require_train_makefx_compile=bool(args.train_makefx_compile and args.product_backend == "cueq"),

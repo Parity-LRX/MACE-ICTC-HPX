@@ -2,15 +2,15 @@
 
 [返回说明书](README.md) · [English](en/omat0.md) · [LAMMPS 参数](lammps.md)
 
-本章说明 **MACE-OMat-0** 的完整工作流：检查原始模型，使用 HPX 半键算子和实时径向表微调原始参数并保存权重，再建立 HPX 冻结推理计划，最后交给 `mff/torch/kk native_periodic`。
+本章说明 **MACE-OMat-0** 的完整工作流：检查原始模型，使用 HPX 半键算子微调原始参数并保存权重，再建立 HPX 冻结推理计划，最后交给 `mff/torch/kk native_periodic`。
 
 完整单胞的默认冻结入口为 [`prepare_inference` / `mff-infer`](inference.md)，设置 `model_kind="omat"`。单块复用原 OMat 快路径。双层模型的大图分页保留完整两跳几何，第一层只更新中心原子及其一跳邻居，第二层只更新中心原子。`mff-omat-infer` 同样默认 auto，并保留专用径向和内部工作区选项。下文的 `load_omat` / `prepare_omat_inference` 作为模型级接口继续有效。
 
-## 1. 执行路径
+## 1. 两条执行路径
 
 | 任务 | 当前公开入口 | 参数与能量 |
 |---|---|---|
-| HPX 能量/力微调 | `OMatTrainHP` + `prepare_training_graph` | 原始参数、实时径向压缩、半键、联合混合伴随与 FP64 能量归约 |
+| HPX 能量/力微调 | `OMatTrainHP` + `prepare_training_graph` | 原始参数、直接半键、联合混合伴随与 FP64 能量归约 |
 | 原生参考 | `foundation_forward_fp64` | 原生 MACE autograd 和 FP64 能量归约 |
 | 冻结 Python 推理 | `load_omat` + `prepare_omat_inference` | 专用 HPX 半键推理；保留 E0、Agnesi、两层 density 和 ZBL |
 | NPZ 图推理 | `mff-omat-infer` | 固定权重，动态输入图；该 CLI 加载 FP32 几何 |
@@ -69,7 +69,7 @@ configuration = config_from_atoms(atoms, head_name=head)
 data = AtomicData.from_config(
     configuration, z_table=table, cutoff=float(native.r_max), heads=list(native.heads),
 )
-mace_batch = torch_geometric.batch.Batch.from_data_list([data]).to('cuda').to_dict()
+mace_batch = torch_geometric.batch.Batch.from_data_list([data]).to_dict()
 ```
 
 `node_attrs` 列顺序对应完整元素库，不能把当前结构的少数元素重新编号为一个缩小的模型。图中 `edge_index` 是完整双向边；`shifts` 是 Cartesian 位移，`unit_shifts` 是整数晶格平移。训练保持 FP32 特征与匹配的 FP32 几何输入。
@@ -82,11 +82,21 @@ mace_batch = torch_geometric.batch.Batch.from_data_list([data]).to('cuda').to_di
 
 ```python
 from dataclasses import asdict
+from torch.utils.data import DataLoader
 from mace_ictc.hp import OMatTrainHP, OMatTrainingConfig
 
+energy_buffers = {name: value.detach().double().clone() for name, value in {
+    'atomic_energies': native.atomic_energies_fn.atomic_energies,
+    'scale': native.scale_shift.scale, 'shift': native.scale_shift.shift}.items()}
 training_model = OMatTrainHP(native, config=OMatTrainingConfig()).cuda().float().train()
 print(training_model.check_training())
 native = training_model.native
+native.atomic_energies_fn.atomic_energies = energy_buffers['atomic_energies'].cuda()
+native.scale_shift.scale = energy_buffers['scale'].cuda()
+native.scale_shift.shift = energy_buffers['shift'].cuda()
+dataset = training_model.prepare_dataset([data])  # CPU AtomicData，逐结构只配对一次
+loader = DataLoader(dataset, batch_size=1, collate_fn=dataset.collate_fn)
+mace_batch = next(iter(loader))  # CPU 几何/标签 + 预处理半键
 prepared = training_model.prepare_training_graph(mace_batch)
 trainable_names = [name for name, p in native.named_parameters() if p.requires_grad]
 parameters = [p for p in native.parameters() if p.requires_grad]
@@ -106,7 +116,7 @@ for step in range(2):
     optimizer.step()
 ```
 
-`training=True` 保留力损失二次反传，力张量保持连接。周期位移先在 FP64 中作减法，再转为 FP32 特征。存储的神经网络参数、节点特征和消息收缩保持 FP32。默认的实时径向/密度路径在每次 forward 从当前权重以 FP64 构造可微系数，再将投影系数转为 FP32 供消息内核使用。能量读出及层/原子/图累加采用 FP64，包括 E0 和 ZBL。只要有键短于配置的 `min_bond_A`，整个调用就使用原始 direct 径向公式。保持动态执行，关闭 inference mode、autocast、TF32 和 BF16 补偿。
+`training=True` 保留力损失二次反传；力张量保持连接。周期位移先在 FP64 中作减法，再转为 FP32 特征；节点、消息、径向网络和 density 保持 FP32。能量读出及层/原子/图累加采用 FP64，ZBL 半键值先升为 FP64 再归约到双端。保持动态执行，关闭 inference mode、autocast、TF32 和 BF16 补偿。
 
 优化器只更新 `training_model.native` 的原始参数。目标总能量包含 checkpoint 的 E0、scale/shift 和 ZBL，不重复加入 E0。可冻结部分原始参数并记录实际 `trainable_names`。两个 step、学习率和 loss 权重用于展示接口；实际训练需要划分、批量与独立精度评估。
 
@@ -130,31 +140,51 @@ optimizer.step()
 
 ### 数据集拓扑准备
 
-固定数据集可在 CPU 数据准备时验证每个结构的双向邻居，保存不含权重/坐标的 host 半键快照。训练步中仍组装当前 batch 的设备 CSR；不在每步重复对完整双向边作 CPU 排序。
+`prepare_dataset` 默认使用 `topology_schedule='preprocessed'`。它在 CPU 上物化固定结构和标签，逐结构验证双向邻居并保存半键。拼批时只组合这些半键，不拼接或上传完整双向边，也不在每个微批回传 CPU 配对排序。设备 CSR 与元素行分组仍按当前微批构造。
 
 ```python
-from mace_ictc.hp import OMatTrainingTopology
-
-topology = OMatTrainingTopology.from_mace(mace_batch, native.atomic_numbers)
-prepared = training_model.prepare_training_graph(mace_batch, topology=topology)
+dataset = training_model.prepare_dataset(atomic_data_records)  # CPU AtomicData 或字典
+loader = DataLoader(dataset, batch_size=16, shuffle=True, num_workers=0,
+                    collate_fn=dataset.collate_fn)
+prepared = None
+for mace_batch in loader:
+    prepared = (training_model.prepare_training_graph(mace_batch) if prepared is None
+                else prepared.with_graph(mace_batch))
+    prediction = prepared(training=True, compute_force=True)
+    target_energy = mace_batch['energy'].to(prediction['energy'])
+    target_forces = mace_batch['forces'].to(prediction['forces'])
+    # 按原训练方案构造损失，再调用 prepared.backward_loss(loss)。
 ```
 
-批量数据可将单结构 `AtomicData` 和对应拓扑成对保存，collate 时组合；下面的 collate 保持 CPU 数据，`prepare_training_graph` 负责设备传输。
+使用 `torch.utils.data.DataLoader` 保留这里的 `collate_fn`。批次中的 `omat_topology` 自动由 `prepare_training_graph`、`with_graph` 和 `training_model(mace_batch)` 读取，无需逐批传 `topology=`。几何和标签保持 CPU 数据，分别由计划和损失代码传到设备，不要对整个批次字典统一调用 `.to('cuda')`。能量、力、应力和权重沿用 MACE 拼批约定，不对总能量减 E0。可通过 `prepared.diagnostics()['topology_route']` 查询实际路径。
+
+保留原完整有向图路径：
 
 ```python
-def collate_omat(records):
-    data_list, topologies = zip(*records)
-    batch = torch_geometric.batch.Batch.from_data_list(list(data_list)).to_dict()
-    topology = OMatTrainingTopology.batch(topologies)
-    return batch, topology
+training_model.configure_training(topology_schedule='directed')
+dataset = training_model.prepare_dataset(atomic_data_records)
+loader = DataLoader(dataset, batch_size=16, collate_fn=dataset.collate_fn)
 ```
 
-单结构拓扑可用 `OMatTrainingTopology.from_mace(atomic_data.to_dict(), atomic_numbers_cpu)` 构造。拓扑是邻居定义的快照；邻居、原子顺序或元素改变后重建，不能用旧快照代替新图。`topology=` 是提供图的权威入口；传入时以该快照为准，不再配对 batch 中的双向边。所有径向值和门控仍由当前坐标与当前权重重新求值。
+`OMatTrainingDataset` 与顶层 `collate_omat_training` 也可从 `mace_ictc.hp` 导入。数据集保存独立 CPU 快照，源数据或取出的张量改动不会修改内部样本。更改结构、邻居、周期像、元素、原子顺序、cutoff 或标签后重建数据集和 loader。缓存占用主机内存，`num_workers=0` 可避免 worker 副本开销；已启动的 worker 不会自动接收父进程重建的数据集。
+
+已有自定义原始有向批次继续兼容，其实际路径为 `directed`；要省去拼批和传输开销，需要切换至上述默认数据入口。手工 `OMatTrainingTopology.from_mace` 和显式 `topology=` 接口仍有效。显式快照与批次内快照冲突时会报错。所有径向值和门控仍由当前坐标与当前权重重新求值。
+
+完整的命令行训练示例在 [`examples/omat_training.py`](../../examples/omat_training.py)：
+
+```sh
+python examples/omat_training.py --checkpoint /models/mace-omat-0-medium.model \
+    --data /data/train.extxyz --output /models/omat-training.pt --batch-size 16
+```
+
+示例默认预处理半键，可用 `--topology-schedule directed` 切回原方案。它演示完整能量与力损失更新及训练状态保存，使用 extxyz 中的 `REF_energy` 和 `REF_forces`，可通过对应 CLI 参数修改标签名。生产训练的 E0、数据划分、微批累积、优化器和学习率方案由训练脚本保持一致。
 
 ### 默认调度与切回选项
 
 | `OMatTrainingConfig` | 默认 | 含义 |
 |---|---|---|
+| `topology_schedule` | `preprocessed` | `prepare_dataset` 默认逐结构预处理半键；`directed` 保留完整双向边输入 |
+| `training_execution` | `auto` | 当前训练融合与调度；`legacy` 恢复此前节点、元素归约和径向缓存策略 |
 | `edge_chunk_size` | `65536` | 每页半键数，不按原子数切换 |
 | `cache_gates` | `True` | 仅在当前 autograd 图内保留门控 |
 | `joint_mixed` | `True` | 适用时采用联合混合伴随，其余导数使用完整伴随 |
@@ -171,7 +201,13 @@ def collate_omat(records):
 | `radial_projection_schedule` | `bounded` | 仅用于 `projected`：分块 FP64 系数投影与解析回传；`full` 使用完整 FP64 投影作对照 |
 | `radial_projection_chunk_bytes` | `256<<20` | 仅用于 `projected` 的分块宽 FP64 临时张量预算，不含输出系数与窄隐藏状态 |
 
-各层默认使用投影式径向/密度压缩、占用区间布局、分块投影和固定基缓存，学习到的系数每步重建。切回直接半键消息后重新准备图：
+各层默认使用投影式径向/密度压缩、占用区间布局、分块投影和固定基缓存，学习到的系数每步重建。
+
+自动训练对兼容的双层网络采用连续分量布局，并融合密度缩放的一阶与混合反传。首层可在有序元素对和占用区间上合并线性映射，投影表受 64 MiB 上限约束；超出条件时沿用通用消息路径。具备原生 FP64 矩阵指令的设备可直接将双精度系数投影写入 FP32 输出，并保留 FP64 参数梯度累加。其他设备和小工作区使用原分块 FP64 投影。原径向函数、五次插值、完整元素库和 canonical 参数均保留。
+
+固定基缓存可在不同训练图之间复用。完整的固定 Agnesi 均值与径向结点表连同地址元数据能装入 `radial_basis_cache_bytes` 时，采用直接寻址，覆盖当前 checkpoint 支持的任意元素组合。预算不足时沿用占用结点的 LRU 缓存。可学习的径向参数或基函数状态更新会使相应缓存失效，径向网络、通道权重与 SC 权重仍在每步实时计算。`training_execution='legacy'` 可恢复此前训练实现，不改变推理或分页配置。
+
+切回直接半键消息后重新准备图：
 
 ```python
 training_model.configure_training(
@@ -204,7 +240,7 @@ prepared = training_model.prepare_training_graph(
 
 OMat 的 Agnesi 变换只通过共价半径均值依赖元素。当半径固定时，完全相同的 FP64 均值共享图/节点元数据，不做量化或容差合并；学习到的系数仍逐次重建。原始与执行模块的参数注册和梯度标志共同禁止可学习半径的均值别名，保留各元素半径独立的 canonical 导数。固定 buffer 的版本变化会重建布局。可在配置或准备图时设 `radial_pair_sharing=False` 做 ordered-pair 对照。ZBL、节点特征和 canonical 元素权重保持原元素索引。
 
-`reciprocal_shift_atol_A=1e-6` 检查 Cartesian shift 与整数 image/cell 的舍入一致性，不筛选结构。原生参考可用 `foundation_forward_fp64(native, dict(mace_batch), training=True, compute_force=True)`。
+`reciprocal_shift_atol_A=1e-6` 检查 Cartesian shift 与整数 image/cell 的舍入一致性，不筛选结构。原生参考需要完整有向图，独立构造 `directed_reference = torch_geometric.batch.Batch.from_data_list([data]).to('cuda').to_dict()`，再调用 `foundation_forward_fp64(native, directed_reference, training=True, compute_force=True)`。
 
 ## 5. 保存与恢复训练状态
 
@@ -228,6 +264,10 @@ restored_training = OMatTrainHP(
     saved['base_checkpoint'], config=OMatTrainingConfig(**saved['training_config']),
 ).cuda().float().train()
 restored = restored_training.native
+for module_name, field in [('atomic_energies_fn', 'atomic_energies'),
+                           ('scale_shift', 'scale'), ('scale_shift', 'shift')]:
+    setattr(getattr(restored, module_name), field,
+            saved['native_state_dict'][f'{module_name}.{field}'].to(device='cuda'))
 restored.load_state_dict(saved['native_state_dict'], strict=True)
 assert list(restored.heads) == [saved['head']]
 assert restored.atomic_numbers.tolist() == saved['atomic_numbers']
@@ -235,12 +275,14 @@ selected = set(saved['trainable_names'])
 for name, parameter in restored.named_parameters():
     parameter.requires_grad_(name in selected)
 restored_parameters = [p for p in restored.parameters() if p.requires_grad]
-restored_optimizer = torch.optim.AdamW(restored_parameters, lr=1e-5)
+optimizer_type = {'torch.optim.Adam': torch.optim.Adam, 'torch.optim.AdamW': torch.optim.AdamW}[
+    saved.get('optimizer_class', 'torch.optim.AdamW')]
+restored_optimizer = optimizer_type(restored_parameters, **saved.get('optimizer_kwargs', {'lr': 1e-5}))
 restored_optimizer.load_state_dict(saved['optimizer_state_dict'])
 restored_prepared = restored_training.prepare_training_graph(mace_batch)
 ```
 
-恢复后用 `restored_prepared` 继续 HPX 训练，参数映射由基础架构重新准备。若使用 scheduler、EMA、随机采样或梯度累积，还需保存其状态、拆分索引和采样进度。基础 `.model` 与恢复字典需一起保留；字典不是可直接交给 LAMMPS 的势函数。
+恢复后用 `restored_prepared` 继续 HPX 训练，参数映射由基础架构重新准备。数据集和 loader 采用保存的 `topology_schedule` 重建，尤其不能把预处理批次传给恢复的 `directed` 配置。若使用 scheduler、EMA、随机采样或梯度累积，还需保存其状态、拆分索引和采样进度。基础 `.model` 与恢复字典需一起保留；字典不是可直接交给 LAMMPS 的势函数。
 
 ## 6. 保存完整原生部署权重
 
@@ -297,11 +339,13 @@ print(plan.diagnostics())
 | `intervals` | `256` | 径向区间数 |
 | `degree` | `7` | 径向多项式阶数 |
 | `page_edges` | `None` | 默认由消息宽度和设备预算决定，不按固定原子数切换 |
-| `node_page` | `8192` | 节点工作区分页 |
+| `node_page` | `None` | 合格完整本地图默认32,768行，所有权页及原调度默认8,192行；显式正整数覆盖 |
 | `bounded_workspace` | `True` | 限制冻结求力中间消息/节点工作区 |
 | `moment_edge_schedule` | `indexed` | `indexed/scan`，第一层节点页的半键索引或逐页全边扫描 |
 
 `auto` 先评估展开门控表，再尝试窄径向隐藏表，超预算时使用原始网络。`table/hidden` 显式覆盖自动选择；它们并不承诺小于总显存上限。预算针对固定系数，不是整个运行的显存 cap。Agnesi 元素对只有在 FP64 拟合均值完全相同时才共享表，其他元素权重和 ZBL 保持独立。
+
+首层消息支持检查点元素库内任意元素组合。一至三种活跃元素保留原专用路径。更多元素按实际接收行数、半键数、通道数和门控缓存比较计算量，选择有界发送元素窗口或原消息路径，不按元素数量设置切换阈值。Agnesi 仍依赖原来的两个端点元素，接收元素选择保持在学习到的密度归一化之前。临时页借用原矩张量或门控页额度，不按元素数扩张为整图工作区。`HPX_OMAT_FIRST_WINDOWS=0` 可恢复原首层调度，`HPX_OMAT_FIRST_WORKSPACE_BYTES` 可缩小新首层工作区。默认关闭的 `HPX_OMAT_FIRST_BOND_PAGES=1` 可显式请求复用门控存储的半键页。`diagnostics()` 的 `first_message` 为 `window`、`legacy`、`moments` 或 `bond_pages`，对应的 `first_moment_window` 和 `first_bond_page` 报告工作区和预算。
 
 ```python
 plan = prepare_omat_inference(
@@ -312,6 +356,14 @@ plan = prepare_omat_inference(
 ```
 
 `diagnostics()` 报告实际路线、系数字节数、保留元素、工作区和数值约定。`mode='live'` 用于直接径向对照；短键回退不筛掉构型，不改变 cutoff。
+
+合格的完整本地图默认启用冻结节点、首层投影、第二层消息、层间桥接及读出融合，`auto` 与 `speed` 共用相同内核。窄表及原始径向路径也可使用冻结节点融合。多元素窗口在原有临时额度内合并发送元素，默认目标为每窗口8种，并相应缩小接收行数；`HPX_OMAT_FIRST_SENDER_SPAN=0` 恢复原窗口形状。真正的所有权页、halo 和通信计划保留原节点页、预算和执行次序。
+
+当 C128 完整图使用投影径向表、发送元素可由一个窗口覆盖且逐角阶节点与末层融合均可用时，默认将接收元素映射折叠入首层窗口。SM80 上满足末层融合和前向驻留条件时，还会按接收元素的稳定顺序访问节点，输出仍按原节点编号写回。折叠常量和排序索引同时计入原首层窗口与末层驻留预算。`HPX_OMAT_WINDOW_FOLD=0` 和 `HPX_OMAT_RECEIVER_ORDER=0` 可分别关闭这两项；仅恢复原发送跨度不一定关闭折叠和排序。更多元素超出这些条件时使用原有有界窗口、窄表或直接径向路径。`diagnostics()` 的 `window_fold`、`receiver_order` 反映实际安装状态，`first_moment_window` 给出当前安装窗口的尺寸；短键临时回退不改写这份计划信息。
+
+`HPX_PRETRAINED_FUSION=0` 关闭自动融合配置，已有显式低层开关继续生效。`HPX_OMAT_NODE_PAGE` 只覆盖完整本地图的默认节点行数，显式 Python `node_page` 优先。邻居图或元素改变后重新绑定；自动解析的完整本地图页不会沿用到后续所有权页。配置在准备时按计划保存，不修改进程环境，也不进入训练路径。统一 Python 入口的 `diagnostics()['frozen_fusion']` 报告实际安装的节点算子和层间融合。
+
+对已准备计划请求应力、`owned_mask` 或 `feature_exchange` 时，当前计划恢复原调度；通过 `with_graph` 重新绑定合格完整本地图后可再次启用自动融合。
 
 ## 9. NPZ 命令行推理
 
