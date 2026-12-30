@@ -58,7 +58,8 @@ def _source(plan):
             i = ell * ell + j
             address = f"n*C*16+{ell*ell}*C+c*{mag}+{j}"
             indices.append(address)
-            old = f"u{i}=tl.load(X+(row*16+{i} if PACKED else {address}),valid,0.)"
+            old = (f"u{i}=tl.load(X+((n*16+{i})*C+c if PACKED==2 else "
+                   f"(row*16+{i} if PACKED else {address})),valid,0.)")
             if source.count(old) != 1:
                 raise RuntimeError("Unexpected generated circuit input")
             source = source.replace(old, f"raw{i}=tl.load(X+{address},valid,0.)\n"
@@ -67,7 +68,8 @@ def _source(plan):
     q = plan["basis_input"]
     for i, address in enumerate(indices):
         value = _sum(f"{float(q[i][j])!r}*d{j}" for j in range(size) if q[i][j] != 0.)
-        old = f"        tl.store(Y+(row*16+{i} if PACKED else {address}),{value},valid)"
+        old = (f"        tl.store(Y+((n*16+{i})*C+c if PACKED==2 else "
+               f"(row*16+{i} if PACKED else {address})),{value},valid)")
         if source.count(old) != 1:
             raise RuntimeError("Unexpected generated circuit input cotangent")
         # The polynomial transpose remains in FP32. Each boundary multiply
