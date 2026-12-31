@@ -1716,7 +1716,7 @@ class ForceTrainer:
                           f"Fmae={_va['force_mae']:.6g} Emae={_va['energy_mae_avg']:.6g}"
                           f"{_stress_metrics}", flush=True)
                     self._append_loss_csv(epoch, self.global_step, "mid", _va)
-                    self._save_rolling_checkpoint(epoch)
+                self._checkpoint_after_validation(epoch)
                 if self._dist_ready():
                     dist.barrier()
                 self.model.train()
@@ -1921,15 +1921,7 @@ class ForceTrainer:
                 log.info(msg)
                 print(msg, flush=True)
             self._step_scheduler_after_epoch(cur)
-            improved = cur < self.best_validation_loss
-            if improved:
-                self.best_validation_loss = cur
-            should_save = self.checkpoint_path is not None and improved
-            if should_save:
-                self._sync_dispersion_graph_observation()
-                if self.main_process:
-                    self.save_checkpoint(self.checkpoint_path, epoch=epoch)
-            self._save_rolling_checkpoint(epoch)
+            self._checkpoint_after_validation(epoch, metric=cur)
             if self._dist_ready():
                 dist.barrier()
             if self._reached_max_steps():
@@ -1947,14 +1939,23 @@ class ForceTrainer:
                 va["energy_rmse_avg"], va["force_mae"], va["energy_mae_avg"],
             )
             self._append_loss_csv(epoch, self.global_step, label, va)
-            if cur < self.best_validation_loss:
-                self.best_validation_loss = cur
-                if self.checkpoint_path is not None:
-                    self._sync_dispersion_graph_observation()
-                    self.save_checkpoint(self.checkpoint_path, epoch=epoch)
-            self._save_rolling_checkpoint(epoch)
-        self.best_validation_loss = self._broadcast_float(self.best_validation_loss)
+        self._checkpoint_after_validation(epoch, metric=cur)
         return va
+
+    def _checkpoint_after_validation(self, epoch: int, *, metric: float | None = None) -> None:
+        """All ranks participate. A missing metric requests rolling checkpoints only."""
+        improved = metric is not None and metric < self.best_validation_loss
+        if improved:
+            self.best_validation_loss = metric
+        # The metric has already been broadcast, but only rank zero needs a path.
+        save = self.checkpoint_path is not None and (improved or self.keep_checkpoints > 0)
+        if not self._broadcast_float(float(save)):
+            return
+        self._sync_dispersion_graph_observation()
+        if self.main_process:
+            if improved:
+                self.save_checkpoint(self.checkpoint_path, epoch=epoch)
+            self._save_rolling_checkpoint(epoch)
 
     # -------------------------------------------------------------- checkpoint
     def _collect_arch_metadata(self):
@@ -2190,10 +2191,12 @@ class ForceTrainer:
         No-op when ``keep_checkpoints <= 0`` (default), so existing runs are unaffected."""
         if self.keep_checkpoints <= 0 or self.checkpoint_path is None or not self.main_process:
             return
-        self._sync_dispersion_graph_observation()
         stem, ext = os.path.splitext(self.checkpoint_path)
         path = f"{stem}.e{epoch}s{self.global_step}{ext or '.pth'}"
         self.save_checkpoint(path, epoch=epoch)
+        # Step and epoch validation can write the same file on the last update.
+        if self._rolling_ckpts and self._rolling_ckpts[-1] == path:
+            return
         self._rolling_ckpts.append(path)
         while len(self._rolling_ckpts) > self.keep_checkpoints:
             old = self._rolling_ckpts.pop(0)
