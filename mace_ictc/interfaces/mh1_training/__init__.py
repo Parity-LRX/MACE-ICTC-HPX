@@ -7,6 +7,7 @@ from math import isfinite
 import torch
 
 from mace_ictc._defaults import DEFAULT_RADIAL_LOWER_A
+from mace_ictc._training_autograd import training_autograd
 from mace_ictc.hp import direction_harmonics
 
 from ..foundation_training import FoundationTrainHP, FoundationTrainingConfig
@@ -129,7 +130,8 @@ class _PreparedTraining:
             offset = atomic.new_zeros(self.graph_count).index_add(0, self.batch, atomic)
             result = dict(energy=interaction + offset, interaction_energy=interaction)
             if compute_force or compute_stress:
-                gradient, = torch.autograd.grad(node.sum(), vectors, create_graph=training, retain_graph=training)
+                with training_autograd(vectors, enabled=training and self.model.training_config.training_execution == "auto"):
+                    gradient, = torch.autograd.grad(node.sum(), vectors, create_graph=training, retain_graph=training)
             if compute_force:
                 forces = torch.zeros_like(positions).index_add(0, left, gradient)
                 result["forces"] = forces.index_add(0, right, -gradient)
@@ -146,7 +148,8 @@ class _PreparedTraining:
 
     def backward_loss(self, loss):
         """Differentiate energy/force/stress losses with respect to canonical parameters."""
-        loss.backward(inputs=[param for param in self.model.native.parameters() if param.requires_grad])
+        with training_autograd(loss, enabled=self.model.training_config.training_execution == "auto"):
+            loss.backward(inputs=[param for param in self.model.native.parameters() if param.requires_grad])
 
 
 def prepare_mh1_training(model, graph, *, min_bond_A=DEFAULT_RADIAL_LOWER_A, intervals=384, tabulate_radial=True,

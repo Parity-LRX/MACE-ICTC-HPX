@@ -178,11 +178,25 @@ class _FixedBasisCache:
         return tuple(result[:, i].contiguous() for i in range(3))
 
 
+def _compact_codes(codes, size):
+    """Sorted unique and inverse for nonnegative codes in a small known range."""
+    # Only compact dense domains. Keep sort for sparse or very large domains
+    # and avoid concurrent duplicate writes in deterministic mode.
+    if (not codes.is_cuda or codes.numel() < 32768 or size > min(65536, codes.numel() // 4)
+            or torch.are_deterministic_algorithms_enabled()):
+        return codes.unique(sorted=True, return_inverse=True)
+    present = torch.zeros(size, device=codes.device, dtype=torch.bool)
+    present.index_fill_(0, codes, True)
+    ids = present.nonzero().flatten()
+    ranks = present.cumsum(0) - 1
+    return ids, ranks.index_select(0, codes)
+
+
 class RadialGrid:
     """Pair metadata; interval occupancy is rebuilt for each set of radii."""
 
     def __init__(self, model, graph, species, config, *, native_radial=None,
-                 basis_cache_bytes=None, previous=None):
+                 basis_cache_bytes=None, previous=None, defer_pairs=False):
         self.lower = float(config.min_bond_A)
         self.cutoff = float(model.core.max_radius)
         self.intervals = config.intervals
@@ -190,8 +204,9 @@ class RadialGrid:
         self.scale = self.intervals / (self.cutoff - self.lower)
         self.elements = model.atomic_numbers.numel()
         source, receiver = graph._source, graph._receiver
-        self.ordered_pairs, self._ordered_slots = (species[source] * self.elements + species[receiver]).unique(
-            sorted=True, return_inverse=True)
+        codes = species[source] * self.elements + species[receiver]
+        self.ordered_pairs, self._ordered_slots = (_compact_codes(codes, self.elements**2)
+            if config.training_execution == "auto" else codes.unique(sorted=True, return_inverse=True))
         self.pairs, self.pair = self.ordered_pairs, self._ordered_slots
         self.share_pairs = config.radial_pair_sharing
         self.optimized = config.training_execution == "auto"
@@ -225,7 +240,8 @@ class RadialGrid:
             self.inverse = torch.linalg.inv(equations)
         self._geometry = geometry
         self.last_counts = {}
-        self.refresh_pairs(model)
+        if not defer_pairs:
+            self.refresh_pairs(model)
 
     def basis_cache_info(self):
         return dict(self.fixed.last_stats)
@@ -335,7 +351,12 @@ class RadialGrid:
         with torch.no_grad():
             cells = torch.where(span >= 0, self.pair * self.intervals + span.long(), -1)
             if self.layout == "occupied":
-                unique, inverse = cells.unique(sorted=True, return_inverse=True)
+                if self.optimized:
+                    # Reserve zero for bonds outside the cutoff.
+                    unique, inverse = _compact_codes(cells + 1, self.pairs.numel() * self.intervals + 1)
+                    unique = unique - 1
+                else:
+                    unique, inverse = cells.unique(sorted=True, return_inverse=True)
                 occupied = unique[unique >= 0]
                 offset = (unique[:1] < 0).long()
                 index = torch.where(span >= 0, inverse - offset, -1).int()
@@ -478,10 +499,13 @@ def tables(model, grid, distances, *, linear_schedule, projection_schedule="full
 
 def density_values(table, coordinate, index):
     """Small density bank with ordinary autograd through its mixed derivative."""
-    coefficients = table.index_select(0, index.long().clamp_min(0))
-    value = coefficients[:, -1]
-    for degree in range(table.size(1) - 2, -1, -1):
-        value = value * coordinate[:, None] + coefficients[:, degree]
+    # One unbind lets autograd stack all coefficient gradients together
+    # instead of materializing a full zero-padded bank per degree.
+    coefficients = table.index_select(0, index.long().clamp_min(0)).unbind(1)
+    value = coefficients[-1]
+    x = coordinate[:, None]
+    for coefficient in reversed(coefficients[:-1]):
+        value = value * x + coefficient
     return torch.where(index[:, None] >= 0, value, 0.)
 
 

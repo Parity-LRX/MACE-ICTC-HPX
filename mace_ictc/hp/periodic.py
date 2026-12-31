@@ -8,6 +8,7 @@ from os import getenv
 import torch
 
 from .._defaults import DEFAULT_RADIAL_LOWER_A
+from .._training_autograd import training_autograd
 from .periodic_graph import PeriodicGraph
 
 
@@ -711,7 +712,8 @@ class PeriodicPlan:
                     targets = (pos,)
                 energy = reduce(atomic)
                 total = energy.sum() + sum(target.sum() * 0. for target in targets)
-                derivative = torch.autograd.grad(total, targets, create_graph=create_graph)
+                with training_autograd(total, enabled=create_graph and self.training_execution == "auto"):
+                    derivative = torch.autograd.grad(total, targets, create_graph=create_graph)
                 force = -derivative[0]
                 virial = derivative[1] if stress else None
             else:
@@ -719,7 +721,8 @@ class PeriodicPlan:
                                                 joint=create_graph, direction=direction, interpolation=interpolation,
                                                 feature_exchange=feature_exchange)
                 energy = reduce(atomic)
-                derivative, = torch.autograd.grad(energy.sum(), vectors, create_graph=create_graph)
+                with training_autograd(energy, enabled=create_graph and self.training_execution == "auto"):
+                    derivative, = torch.autograd.grad(energy.sum(), vectors, create_graph=create_graph)
                 force = torch.zeros_like(positions, dtype=derivative.dtype).index_add_(0, graph._source, derivative)
                 force.index_add_(0, graph._receiver, -derivative)
                 virial = None

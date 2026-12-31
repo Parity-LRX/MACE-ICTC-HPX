@@ -123,10 +123,10 @@ class RadialGrid:
 
 def _density(table, x, index):
     active = index >= 0
-    coefficients = table.index_select(0, index.clamp_min(0)).squeeze(-1)
-    value = coefficients[:, -1]
-    for k in range(coefficients.shape[1] - 2, -1, -1):
-        value = value*x + coefficients[:, k]
+    coefficients = table.index_select(0, index.clamp_min(0)).squeeze(-1).unbind(1)
+    value = coefficients[-1]
+    for coefficient in reversed(coefficients[:-1]):
+        value = value*x + coefficient
     return torch.where(active, value, 0.0)[:, None]
 
 

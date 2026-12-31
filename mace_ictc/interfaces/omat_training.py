@@ -16,6 +16,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .._defaults import DEFAULT_RADIAL_LOWER_A
+from .._training_autograd import training_autograd
 from ..models.operator_plans import supports_triton_cuda
 
 
@@ -394,7 +395,8 @@ class _Execution(nn.Module):
         energy = atomic.new_zeros(cell.size(0)).index_add(0, graph._batch, atomic + offsets)
         result = dict(energy=energy, interaction_energy=interaction, atomic_energy=atomic + offsets)
         if compute_force or compute_stress:
-            gradient, = torch.autograd.grad(atomic.sum(), vectors, create_graph=training, retain_graph=training)
+            with training_autograd(vectors, enabled=training and optimized):
+                gradient, = torch.autograd.grad(atomic.sum(), vectors, create_graph=training, retain_graph=training)
         if compute_force:
             forces = gradient.new_zeros((graph.num_atoms, 3), dtype=torch.float64)
             forces.index_add_(0, source, gradient.double()).index_add_(0, receiver, -gradient.double())
@@ -582,8 +584,11 @@ class _PreparedTraining:
                 previous_radial_grid = None
             if previous_radial_grid is None and store is not None and token == store.token:
                 previous_radial_grid = store
+            # Build pair metadata once from the canonical buffers used inside
+            # functional_call, not first from the converted module's copies.
             self.radial_grid = RadialGrid(owner.execution.model, graph, species, radial_config,
-                                         native_radial=owner.native.radial_embedding, previous=previous_radial_grid)
+                                         native_radial=owner.native.radial_embedding, previous=previous_radial_grid,
+                                         defer_pairs=True)
             grid = self.radial_grid
             grid.token = token
             owner._basis_reuse = None
@@ -639,7 +644,8 @@ class _PreparedTraining:
         parameters = tuple(p for p in self.model.native.parameters() if p.requires_grad)
         if not parameters:
             raise ValueError("No canonical OMat parameters are trainable")
-        loss.backward(inputs=parameters)
+        with training_autograd(loss, enabled=self.radial_config.training_execution == "auto"):
+            loss.backward(inputs=parameters)
 
     def diagnostics(self):
         return dict(**asdict(self.radial_config), canonical_parameters=self.model._mapping["parameters"],
@@ -710,15 +716,16 @@ def prepare_omat_training(model, data, *, topology=None, reciprocal_shift_atol_A
         raise ValueError("OMat batch indices must be integers")
     batch = data["batch"].detach().to(device=sample.device, dtype=torch.long)
     if (positions.ndim != 2 or positions.size(1) != 3
-            or attrs.shape != (positions.size(0), model.native.atomic_numbers.numel())
-            or not torch.equal(attrs, F.one_hot(attrs.argmax(-1), attrs.size(1)).to(attrs))):
+            or attrs.shape != (positions.size(0), model.native.atomic_numbers.numel())):
+        raise ValueError("Expected positions [N,3] and one-hot attributes over the full OMat element bank")
+    species = attrs.argmax(-1)
+    if not torch.equal(attrs, torch.zeros_like(attrs).scatter_(1, species[:, None], 1.)):
         raise ValueError("Expected positions [N,3] and one-hot attributes over the full OMat element bank")
     if "head" in data and bool((data["head"] != 0).any()):
         raise ValueError("The supported OMat training architecture has one head")
     if (batch.shape != (positions.size(0),) or batch.numel() == 0
             or not torch.equal(batch.unique(sorted=True), torch.arange(cell.size(0), device=sample.device))):
         raise ValueError("Each nonempty OMat batch graph must have a cell and contiguous graph index")
-    species = attrs.argmax(-1)
     numbers = model.native.atomic_numbers.index_select(0, species)
     if topology is None:
         if "edge_index" not in data or "unit_shifts" not in data:

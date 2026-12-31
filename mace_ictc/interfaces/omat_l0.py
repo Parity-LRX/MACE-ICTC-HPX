@@ -65,7 +65,8 @@ def project(x, layer, rows, g, index, graph):
     pair = torch.stack((d*size+s,s*size+d),1).flatten()
     ij = index.to(torch.int64).repeat_interleave(2)
     keys = pair*cells+ij.clamp_min(0)
-    unique, inverse = torch.unique(keys,sorted=True,return_inverse=True)
+    from .omat_live_radial import _compact_codes
+    unique, inverse = _compact_codes(keys, size * size * cells)
     target = unique//(cells*size)
     counts = torch.zeros(size,device=x.device,dtype=torch.long).scatter_add_(0,target,torch.ones_like(target))
     padded = ((int(counts.max())+7)//8)*8

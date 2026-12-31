@@ -41,6 +41,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.optim.swa_utils import SWALR
 
+from mace_ictc._training_autograd import training_autograd
 from mace_ictc.utils.scatter import scatter
 from mace_ictc.utils.tensor_utils import map_tensor_values
 from mace_ictc.utils.fidelity import smooth_l1_loss_stats
@@ -1304,16 +1305,18 @@ class ForceTrainer:
         if isinstance(extras, dict) and torch.is_tensor(extras.get("stress_mask", None)):
             stress_mask = extras["stress_mask"].to(device=self.device, dtype=torch.bool).view(-1)
 
+        # One energy per graph, including single structures with an unbatched
+        # cell. Avoid a device-to-host index.max().item() in each scatter.
+        num_mol = target_energies.numel()
+
         def _mol_sum(x):
             if atom_mask is not None:
                 x = x * atom_mask.view([-1] + [1] * (x.dim() - 1))
-            return scatter(x, batch_idx, dim=0, reduce="sum")
+            return scatter(x, batch_idx, dim=0, dim_size=num_mol, reduce="sum")
 
         mapped_A = map_tensor_values(A, self.keys, self.values).to(self.device)
         E_offset_mol = _mol_sum(mapped_A)
         compute_stress = self.c > 0
-        num_mol = cell.shape[0]
-
         use_makefx = (
             training
             and self.train_makefx_compile
@@ -1441,10 +1444,12 @@ class ForceTrainer:
         if atom_mask is not None:
             mb = atom_mask.bool()
             f_pred_l, force_ref_l = f_pred[mb], force_ref_scaled[mb]
-            num_atoms_per_mol = scatter(atom_mask, batch_idx, dim=0, reduce="sum")
+            num_atoms_per_mol = scatter(atom_mask, batch_idx, dim=0, dim_size=num_mol, reduce="sum")
         else:
             f_pred_l, force_ref_l = f_pred, force_ref_scaled
-            num_atoms_per_mol = scatter(torch.ones_like(batch_idx), batch_idx, dim=0, reduce="sum")
+            num_atoms_per_mol = scatter(
+                torch.ones_like(batch_idx), batch_idx, dim=0, dim_size=num_mol, reduce="sum"
+            )
 
         force_loss, force_loss_sum, force_count = self._loss_term_stats(f_pred_l, force_ref_l)
 
@@ -1579,7 +1584,7 @@ class ForceTrainer:
         if self.loss_type == "mse":
             loss = F.mse_loss(pred, target, reduction="none")
             loss_sum = loss.sum()
-            count = loss.new_tensor(float(loss.numel()))
+            count = loss.new_full((), float(loss.numel()))
             return loss_sum / count.clamp_min(1.0), loss_sum, count
         return smooth_l1_loss_stats(pred, target, beta=self.loss_beta)
 
@@ -1640,7 +1645,9 @@ class ForceTrainer:
             # mixed derivatives are still computed for every trainable parameter.
             # The optimizer does not need d(loss)/d(input positions).
             parameters = tuple(p for p in self.model.parameters() if p.requires_grad)
-            loss.backward(inputs=parameters)
+            auto = getattr(self._periodic_plan, "training_execution", None) == "auto"
+            with training_autograd(loss, enabled=auto):
+                loss.backward(inputs=parameters)
         else:
             loss.backward()
 

@@ -517,3 +517,101 @@ def test_legacy_uses_original_lru_and_stream_changes_bypass_mutable_cache():
     original.wait_stream(stream)
     for actual, reference in zip(result, expected, strict=True):
         torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("size", [1, 2305, 7921, 80000])
+def test_dense_code_compaction_matches_unique(size):
+    from mace_ictc.interfaces.omat_live_radial import _compact_codes
+
+    codes = torch.arange(65536, device="cuda") * 17 % size
+    if size == 7921:
+        # A few active species in the full 89 x 89 element bank.
+        codes = codes.new_tensor([0, 87, 177, 4650, 7920])[codes % 5]
+    codes[::3] = 0
+    codes[-1] = size - 1
+    expected = codes.unique(sorted=True, return_inverse=True)
+    ids, inverse = _compact_codes(codes, size)
+    assert torch.equal(ids, expected[0])
+    assert torch.equal(inverse, expected[1])
+    assert torch.equal(ids[inverse], codes)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("mask_all", [False, True])
+def test_dense_occupied_and_l0_indices_match_small_graph(mask_all):
+    from mace_ictc.interfaces import omat_l0
+    from mace_ictc.models.packed_species import PackedSpeciesRows
+
+    model = _model()
+    _, radii, species, graph = _fixture(model)
+    radii[::1 if mask_all else 3] = model.core.max_radius
+    # Repeat the same bonds to cross the dense compaction threshold without
+    # changing the set of occupied intervals or ordered L0 projection rows.
+    species = species.repeat(64)
+    rows = PackedSpeciesRows([(z, torch.where(species == z)[0]) for z in range(2)], len(species))
+    config = OMatTrainingConfig(tabulate_radial=True, radial_table_layout="occupied", min_bond_A=.5)
+    weights = {str(i): torch.eye(128, device="cuda") for i in range(4)}
+    selectors = {key: w.repeat(2, 1, 1) for key, w in weights.items()}
+    layer = SimpleNamespace(message_linear=SimpleNamespace(weights=weights),
+                            message_selector=SimpleNamespace(weights=selectors), avg_num_neighbors=1.)
+    x = torch.randn(2, 128, device="cuda")[species]
+    bank = torch.randn(len(radii), 6, 512, device="cuda")
+
+    def project(repeats):
+        edges = SimpleNamespace(_source=graph._source.repeat(repeats),
+                                _receiver=graph._receiver.repeat(repeats))
+        grid = RadialGrid(model, edges, species, config)
+        view = grid.for_distances(radii.repeat(repeats))
+        folded, ordered = omat_l0.project(x, layer, rows, bank[:len(view.lower)], view.index, edges)
+        return view, folded, ordered
+
+    repeats = 5000
+    ref, table, ids = project(1)
+    large, actual, indices = project(repeats)
+    assert torch.equal(ref.index < 0, radii >= model.core.max_radius)
+    assert torch.equal(large.index, ref.index.repeat(repeats))
+    assert torch.equal(large.knots, ref.knots)
+    assert torch.equal(indices, ids.repeat(repeats))
+    torch.testing.assert_close(actual, table)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_deferred_pairs_use_live_buffers_once():
+    model = _agnesi_model()
+    reference, radii, species, graph = _fixture(model)
+    grid = RadialGrid(copy.deepcopy(model), graph, species,
+                      OMatTrainingConfig(tabulate_radial=True, min_bond_A=.5),
+                      native_radial=model.radial_embedding, defer_pairs=True)
+    assert grid.pair_layout_rebuilds == 0
+    expected = _values(model, reference, radii, species, graph, True)
+    for _ in range(2):
+        actual = _values(model, grid, radii, species, graph, True)
+        torch.testing.assert_close(actual, expected)
+        assert grid.pair_layout_rebuilds == 1
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_density_mixed_pullback_matches_sliced_polynomial(channels):
+    from mace_ictc.interfaces.mh1_training.live_message import _density
+
+    # Include an inactive edge and repeated rows in the coefficient table.
+    table = torch.linspace(-1., 1., 3 * 6 * channels, dtype=torch.double).reshape(3, 6, channels)
+    table.requires_grad_(True)
+    x = torch.linspace(-.95, .92, 7, dtype=torch.double, requires_grad=True)
+    idx = torch.tensor([2, 0, 1, -1, 1, 2, 2], dtype=torch.int32)
+    coeff = table.index_select(0, idx.clamp_min(0).long())
+    reference = coeff[:, -1]
+    for k in range(4, -1, -1):
+        reference = reference * x[:, None] + coeff[:, k]
+    reference = torch.where(idx[:, None] >= 0, reference, 0.)
+
+    def values(y):
+        derivative, = torch.autograd.grad(y.square().sum(), x, create_graph=True)
+        grad, = torch.autograd.grad(derivative.square().sum() + y.square().sum(), table)
+        return y.detach(), derivative.detach(), grad
+
+    expected = values(reference)
+    torch.testing.assert_close(values(density_values(table, x, idx)), expected)
+    if channels == 1:
+        torch.testing.assert_close(values(_density(table, x, idx)), expected)
