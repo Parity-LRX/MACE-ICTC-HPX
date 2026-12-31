@@ -627,7 +627,8 @@ class ForceTrainer:
 
     def _build_scheduler(self, kind, warmup_batches, warmup_start_ratio,
                          decay_step, decay_factor, min_lr):
-        steps_per_epoch = max(1, len(self.train_loader))
+        # The scheduler advances once per optimizer update, including a short final group.
+        steps_per_epoch = max(1, math.ceil(len(self.train_loader) / self.gradient_accumulation_steps))
         total_steps = max(1, self.max_steps or (self.epochs * steps_per_epoch))
         self._warmup_start_lr = max(min_lr, self.learning_rate * float(warmup_start_ratio))
         self._post_warmup_step = 0
@@ -1663,10 +1664,12 @@ class ForceTrainer:
                 break
             self._maybe_activate_stage_two(epoch)
             out = self._compute(batch, training=True)
-            loss = out["total_loss"] / self.gradient_accumulation_steps
+            if accumulation_count == 0:
+                group_size = min(self.gradient_accumulation_steps, n_batches - i)
+            loss = out["total_loss"] / group_size
             self._backward_loss(loss)
             accumulation_count += 1
-            optimizer_step = accumulation_count == self.gradient_accumulation_steps
+            optimizer_step = accumulation_count == group_size
             if optimizer_step:
                 if self.max_grad_norm is not None and self.max_grad_norm > 0:
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)

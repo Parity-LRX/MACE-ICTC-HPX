@@ -748,8 +748,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Optional hard cap on optimizer steps. If omitted, train for --epochs.")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--gradient-accumulation-steps", type=int, default=1,
-                    help="Accumulate this many micro-batches per optimizer step. This permits a "
-                         "smaller memory-resident --batch-size while preserving the effective batch size.")
+                    help="Average this many micro-batch losses per optimizer step. A shorter "
+                         "final group is averaged over its actual size and updated before epoch end.")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--min-lr", type=float, default=1e-6)
     ap.add_argument("--weight-decay", type=float, default=0.0)
