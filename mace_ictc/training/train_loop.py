@@ -627,7 +627,8 @@ class ForceTrainer:
 
     def _build_scheduler(self, kind, warmup_batches, warmup_start_ratio,
                          decay_step, decay_factor, min_lr):
-        steps_per_epoch = max(1, len(self.train_loader))
+        # The scheduler advances once per optimizer update, including a short final group.
+        steps_per_epoch = max(1, math.ceil(len(self.train_loader) / self.gradient_accumulation_steps))
         total_steps = max(1, self.max_steps or (self.epochs * steps_per_epoch))
         self._warmup_start_lr = max(min_lr, self.learning_rate * float(warmup_start_ratio))
         self._post_warmup_step = 0
@@ -1663,10 +1664,12 @@ class ForceTrainer:
                 break
             self._maybe_activate_stage_two(epoch)
             out = self._compute(batch, training=True)
-            loss = out["total_loss"] / self.gradient_accumulation_steps
+            if accumulation_count == 0:
+                group_size = min(self.gradient_accumulation_steps, n_batches - i)
+            loss = out["total_loss"] / group_size
             self._backward_loss(loss)
             accumulation_count += 1
-            optimizer_step = accumulation_count == self.gradient_accumulation_steps
+            optimizer_step = accumulation_count == group_size
             if optimizer_step:
                 if self.max_grad_norm is not None and self.max_grad_norm > 0:
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
@@ -1713,7 +1716,7 @@ class ForceTrainer:
                           f"Fmae={_va['force_mae']:.6g} Emae={_va['energy_mae_avg']:.6g}"
                           f"{_stress_metrics}", flush=True)
                     self._append_loss_csv(epoch, self.global_step, "mid", _va)
-                    self._save_rolling_checkpoint(epoch)
+                self._checkpoint_after_validation(epoch)
                 if self._dist_ready():
                     dist.barrier()
                 self.model.train()
@@ -1862,18 +1865,24 @@ class ForceTrainer:
                     for k, v in ckpt["e3trans_swa_state_dict"].items()
                 }
                 self._swa_n = int(ckpt.get("swa_n_averaged", self._swa_n))
-            self._stage_two_active = bool(
-                ckpt.get("training_hyperparameters", {}).get("stage_two_active", self._stage_two_active)
-            )
-            self._stage_two_activated_epoch = ckpt.get(
-                "training_hyperparameters", {}
-            ).get("stage_two_activated_epoch", self._stage_two_activated_epoch)
-            self._stage_two_activated_step = ckpt.get(
-                "training_hyperparameters", {}
-            ).get("stage_two_activated_step", self._stage_two_activated_step)
-            self._restore_dispersion_graph_observation(
-                ckpt.get("training_hyperparameters", {}).get("dispersion_training_graph_observation", None)
-            )
+            hp = ckpt.get("training_hyperparameters", {})
+            self._stage_two_active = bool(hp.get("stage_two_active", False))
+            self._stage_two_activated_epoch = hp.get("stage_two_activated_epoch")
+            self._stage_two_activated_step = hp.get("stage_two_activated_step")
+            if self._stage_two_active:
+                # Activation is skipped on resume. Restore the live objective without
+                # reactivating SWA, which would reset the optimizer's learning rate.
+                def active_weight(key, name, fallback):
+                    return float(ckpt.get(key, hp.get(name, hp.get("swa_" + name, fallback))))
+
+                self.stage_two_enabled = True
+                self.a = self.stage_two_energy_weight = active_weight(
+                    "a", "energy_weight", self.stage_two_energy_weight)
+                self.b = self.stage_two_force_weight = active_weight(
+                    "b", "force_weight", self.stage_two_force_weight)
+                self.c = self.stage_two_stress_weight = active_weight(
+                    "c", "stress_weight", self.stage_two_stress_weight)
+            self._restore_dispersion_graph_observation(hp.get("dispersion_training_graph_observation"))
             log.warning(
                 "resumed optimizer/global_step from %s at epoch=%d step=%d; "
                 "scheduler history is not serialized, so stateful schedulers resume approximately",
@@ -1918,15 +1927,7 @@ class ForceTrainer:
                 log.info(msg)
                 print(msg, flush=True)
             self._step_scheduler_after_epoch(cur)
-            improved = cur < self.best_validation_loss
-            if improved:
-                self.best_validation_loss = cur
-            should_save = self.checkpoint_path is not None and improved
-            if should_save:
-                self._sync_dispersion_graph_observation()
-                if self.main_process:
-                    self.save_checkpoint(self.checkpoint_path, epoch=epoch)
-            self._save_rolling_checkpoint(epoch)
+            self._checkpoint_after_validation(epoch, metric=cur)
             if self._dist_ready():
                 dist.barrier()
             if self._reached_max_steps():
@@ -1944,14 +1945,23 @@ class ForceTrainer:
                 va["energy_rmse_avg"], va["force_mae"], va["energy_mae_avg"],
             )
             self._append_loss_csv(epoch, self.global_step, label, va)
-            if cur < self.best_validation_loss:
-                self.best_validation_loss = cur
-                if self.checkpoint_path is not None:
-                    self._sync_dispersion_graph_observation()
-                    self.save_checkpoint(self.checkpoint_path, epoch=epoch)
-            self._save_rolling_checkpoint(epoch)
-        self.best_validation_loss = self._broadcast_float(self.best_validation_loss)
+        self._checkpoint_after_validation(epoch, metric=cur)
         return va
+
+    def _checkpoint_after_validation(self, epoch: int, *, metric: float | None = None) -> None:
+        """All ranks participate. A missing metric requests rolling checkpoints only."""
+        improved = metric is not None and metric < self.best_validation_loss
+        if improved:
+            self.best_validation_loss = metric
+        # The metric has already been broadcast, but only rank zero needs a path.
+        save = self.checkpoint_path is not None and (improved or self.keep_checkpoints > 0)
+        if not self._broadcast_float(float(save)):
+            return
+        self._sync_dispersion_graph_observation()
+        if self.main_process:
+            if improved:
+                self.save_checkpoint(self.checkpoint_path, epoch=epoch)
+            self._save_rolling_checkpoint(epoch)
 
     # -------------------------------------------------------------- checkpoint
     def _collect_arch_metadata(self):
@@ -2187,10 +2197,12 @@ class ForceTrainer:
         No-op when ``keep_checkpoints <= 0`` (default), so existing runs are unaffected."""
         if self.keep_checkpoints <= 0 or self.checkpoint_path is None or not self.main_process:
             return
-        self._sync_dispersion_graph_observation()
         stem, ext = os.path.splitext(self.checkpoint_path)
         path = f"{stem}.e{epoch}s{self.global_step}{ext or '.pth'}"
         self.save_checkpoint(path, epoch=epoch)
+        # Step and epoch validation can write the same file on the last update.
+        if self._rolling_ckpts and self._rolling_ckpts[-1] == path:
+            return
         self._rolling_ckpts.append(path)
         while len(self._rolling_ckpts) > self.keep_checkpoints:
             old = self._rolling_ckpts.pop(0)

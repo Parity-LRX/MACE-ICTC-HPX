@@ -7,6 +7,7 @@ import subprocess
 import numpy as np
 import pandas as pd
 from mace_ictc.data.preprocessing import (
+    _check_max_radius,
     extract_data_blocks,
     fit_baseline_energies,
     compute_correction,
@@ -107,6 +108,16 @@ def _merge_shard_h5(shard_h5_paths, out_h5, max_radius=None):
     External links use ABSOLUTE shard paths -> the shard_*/ dirs must be kept and the dataset
     directory is not relocatable without a re-merge. Returns the total number of merged samples."""
     import h5py
+    # External links omit root attributes. Check every shard before opening an
+    # existing merged file for writing, including when inferring the cutoff.
+    shard_h5_paths = list(shard_h5_paths)
+    if not shard_h5_paths:
+        raise ValueError("Cannot infer a neighbor graph from an empty shard list")
+    rcut = None if max_radius is None else _check_max_radius(max_radius, "Shard merge")
+    for src in shard_h5_paths:
+        with h5py.File(src, "r") as shard:
+            rcut = _check_max_radius(shard.attrs.get("max_radius"), src, rcut)
+
     node_counts = []
     edge_counts = []
     gi = 0
@@ -121,19 +132,7 @@ def _merge_shard_h5(shard_h5_paths, out_h5, max_radius=None):
                     edge_counts.append(int(g["edge_src"].shape[0]))
                     fo[f"sample_{gi}"] = h5py.ExternalLink(src_abs, f"sample_{j}")
                     gi += 1
-        # Propagate the neighbor-list cutoff onto the MERGED file so H5Dataset can reject an rcut
-        # mismatch (external links do NOT carry the shard files' root attrs). Prefer the explicit
-        # arg; else read it back from the first shard (each shard stamped it via save_to_h5_parallel).
-        rcut = max_radius
-        if rcut is None:
-            try:
-                with h5py.File(os.path.abspath(shard_h5_paths[0]), "r") as f0:
-                    if "max_radius" in f0.attrs:
-                        rcut = float(f0.attrs["max_radius"])
-            except Exception:
-                rcut = None
-        if rcut is not None:
-            fo.attrs["max_radius"] = float(rcut)
+        fo.attrs["max_radius"] = rcut
     np.savez(
         out_h5 + ".counts.npz",
         node_counts=np.array(node_counts, dtype=np.int64),

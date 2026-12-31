@@ -832,18 +832,34 @@ def process_single_frame(args):
     }
 
 
-def validate_h5_integrity(prefix, h5_path, data_dir='.'):
+def _check_max_radius(value, source, expected=None):
+    """Validate the exact cutoff used to build a neighbor list."""
+    try:
+        radius = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{source} has missing or invalid max_radius={value!r}") from exc
+    if not np.isfinite(radius) or radius <= 0:
+        raise ValueError(f"{source} requires a finite positive max_radius, got {radius}")
+    # Even a small cutoff change can add or remove an edge at the boundary.
+    if expected is not None and radius != expected:
+        raise ValueError(f"{source} has max_radius={radius}, expected {expected}")
+    return radius
+
+
+def validate_h5_integrity(prefix, h5_path, data_dir='.', *, expected_max_radius=None):
     """
     Validate existing H5 file consistency with current raw dataset.
     
     Strategy:
-    1. Check if sample counts match
-    2. Sample check Energy values for first, middle, and last samples
+    1. Check the stored cutoff when a preprocessing radius is requested
+    2. Check if sample counts match
+    3. Sample check Energy values for first, middle, and last samples
     
     Args:
         prefix: Prefix for raw energy file
         h5_path: Path to H5 file to validate
         data_dir: Directory containing raw data files
+        expected_max_radius: Required neighbor cutoff for cache reuse
         
     Returns:
         True if consistent, False otherwise
@@ -861,6 +877,8 @@ def validate_h5_integrity(prefix, h5_path, data_dir='.'):
 
         # 2. Open H5 file for comparison
         with h5py.File(h5_path, 'r') as f:
+            if expected_max_radius is not None:
+                _check_max_radius(f.attrs.get("max_radius"), h5_path, expected_max_radius)
             h5_count = len(f.keys())
             
             # Check A: Count consistency
@@ -905,13 +923,14 @@ def save_to_h5_parallel(prefix, max_radius, num_workers, data_dir='.'):
         num_workers: Number of worker processes
         data_dir: Directory containing input files and for output (default: current directory)
     """
+    max_radius = _check_max_radius(max_radius, "Preprocessing")
     output_file = os.path.join(data_dir, f'processed_{prefix}.h5')
     # Check
     if os.path.exists(output_file):
         print(f"Found existing {output_file}, checking consistency...")
         
         # If validation passes, skip computation directly
-        if validate_h5_integrity(prefix, output_file, data_dir):
+        if validate_h5_integrity(prefix, output_file, data_dir, expected_max_radius=max_radius):
             print(f"Data is up-to-date. Skipping preprocessing.")
             return
         else:

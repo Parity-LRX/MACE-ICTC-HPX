@@ -748,8 +748,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Optional hard cap on optimizer steps. If omitted, train for --epochs.")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--gradient-accumulation-steps", type=int, default=1,
-                    help="Accumulate this many micro-batches per optimizer step. This permits a "
-                         "smaller memory-resident --batch-size while preserving the effective batch size.")
+                    help="Average this many micro-batch losses per optimizer step. A shorter "
+                         "final group is averaged over its actual size and updated before epoch end.")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--min-lr", type=float, default=1e-6)
     ap.add_argument("--weight-decay", type=float, default=0.0)
@@ -1394,12 +1394,14 @@ def main(argv=None):
             training_state=bool(args.resume_training_state),
             strict=not args.finetune,
         )
+        if trainer.c > 0 and getattr(train_ds, "num_stress_labels", None) == 0:
+            raise ValueError("Resumed stress loss requires training data with stress/virial labels")
     if args.eval_only:
         va = trainer._val_pass()
         stress_text = (
             f"\n  Stress: RMSE={va['stress_rmse']:.6g} eV/A^3   "
             f"MAE={va['stress_mae']:.6g} eV/A^3"
-            if args.stress_weight > 0.0 else ""
+            if trainer.c > 0.0 else ""
         )
         print(f"[EVAL-ONLY] ckpt={args.resume_checkpoint}\n"
               f"  val total_loss={va['total_loss']:.6g}\n"
