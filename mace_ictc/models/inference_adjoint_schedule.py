@@ -6,15 +6,9 @@ The score is a source-level live-value proxy, not a measured register count.
 """
 
 
-def _qualified_device(name, capability):
-    """Keep unmeasured devices on the original schedule."""
-    return (capability == (8, 0) and 'A100' in name) or (
-        capability == (8, 9) and name == 'NVIDIA GeForce RTX 4090 D')
-
-
 def choose_channel_tile(plan, edges, capability, need_features=True):
     """Return 0 (original schedule) or 64 for a qualified workload."""
-    if not need_features or capability not in ((8, 0), (8, 9)) or edges < 4096:
+    if not need_features or capability < (8, 0) or edges < 4096:
         return 0
     if not (plan.get('inference_degree_layout', False)
             and plan.get('generated_geometry_streaming', False)
@@ -45,15 +39,12 @@ def adjoint_plan(plan, x, edges, need_features, *, need_geometry=True, need_gate
     if requested == 'auto':
         if not (need_geometry and need_gate):
             return plan
-        # Reject small/light work using host metadata before querying a device.
-        tile = choose_channel_tile(plan, edges, (8, 0))
-        if not tile:
+        if edges < 4096 or x.device.type != "cuda":
             return plan
         import torch
-        properties = torch.cuda.get_device_properties(x.device)
-        capability = (properties.major, properties.minor)
-        if not _qualified_device(properties.name, capability):
+        if torch.version.cuda is None or torch.version.hip:
             return plan
+        tile = choose_channel_tile(plan, edges, torch.cuda.get_device_capability(x.device))
     else:
         tile = requested
     return {**plan, 'generated_channel_tile': tile} if tile else plan

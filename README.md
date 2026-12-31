@@ -328,6 +328,11 @@ Compatible deeper ordinary backbones use GPU rolling when paged. Select
 schedule. See the **[default inference guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md)**
 ([中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)) for Python, CLI and native pair-style controls.
 
+On NVIDIA GPUs with compute capability 8.0 or later, HPX selects message
+kernels and channel tiles from the model, graph and device capabilities.
+Keep the default `auto` profile to use these kernels within the available
+memory budget. Build CUDA extensions and Kokkos for the target GPU.
+
 The primary HPX MD route is `mff/torch/kk native_periodic`. It loads supported
 ordinary ICTC, MH-1 and OMat checkpoints directly, using Kokkos data preparation
 and an embedded Python HPX evaluator. It does not require a `.pt2` export.

@@ -132,7 +132,7 @@ def configure_model(model: torch.nn.Module, *, training=False, policy="auto",
     the fast route. No weights are frozen by this configuration call.
     inference_adjoint_channel_tile (0, 32, 64 or "auto") tiles only frozen-gate first
     adjoints that also need input-feature gradients. The default "auto" uses
-    bounded A100 dispatch for inference and is disabled during training. It
+    workload-based dispatch on NVIDIA SM80+ and is disabled during training. It
     leaves forward and higher derivatives unchanged; 0 forces the old schedule.
     inference_sc_fusion=True fuses immutable basis transforms and channel
     packing into frozen indexed-species CUDA FP32 SC kernels. It also reuses

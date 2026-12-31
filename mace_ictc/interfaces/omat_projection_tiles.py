@@ -1,13 +1,48 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Bounded FP64 products with a narrow tile and mixed input/output storage."""
+from functools import lru_cache
+
 import torch
+
+from ..models.operator_plans import supports_triton_cuda
+
+
+@lru_cache(None)
+def _fp32_to_fp64_ratio(index):
+    """Query the CUDA driver once per visible device ordinal."""
+    import ctypes
+    import sys
+
+    # torch.cuda.get_device_properties does not expose this driver attribute.
+    # Keep the paged FP64 implementation if the optional query is unavailable.
+    CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO = 87
+    try:
+        driver = ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
+        # A metadata probe may run before PyTorch has initialized the driver.
+        if driver.cuInit(0) != 0:
+            return None
+        device, ratio = ctypes.c_int(), ctypes.c_int()
+        if driver.cuDeviceGet(ctypes.byref(device), index) != 0:
+            return None
+        if driver.cuDeviceGetAttribute(ctypes.byref(ratio),
+                CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO, device) != 0:
+            return None
+        return ratio.value
+    except (AttributeError, OSError):
+        return None
 
 
 def supported(weight, cells, chunk_cells):
-    return (weight.is_cuda and weight.dtype == torch.float32 and weight.ndim == 2 and weight.shape[1] == 64
+    if not (weight.is_cuda and weight.dtype == torch.float32 and weight.ndim == 2 and weight.shape[1] == 64
             and weight.size(0) in (512, 1280) and 2048 <= cells < (2**31-8192)//(weight.size(0)*6)
             and 6*cells <= 65535*64 and chunk_cells*6 >= 128*64 and not torch.version.hip
-            and torch.cuda.get_device_capability(weight.device) in ((8, 0), (9, 0), (10, 0)))
+            and supports_triton_cuda(weight.device)):
+        return False
+    # PTX m8n8k4.f64 requires SM80+. Even there, the assembler can emulate
+    # MMA on devices with low FP64 throughput. Use the scalar throughput ratio
+    # as a performance heuristic (CUDA Programming Guide, Compute Capabilities).
+    ratio = _fp32_to_fp64_ratio(weight.device.index)
+    return ratio is not None and 0 < ratio <= 4
 
 
 def extension():
@@ -27,7 +62,7 @@ _CODE = r"""
 template<int mode, typename AT, typename CT>
 __global__ void product(const AT* __restrict__ X, const double* __restrict__ W, CT* __restrict__ Y,
                         int M,int N,int K) {
-#if __CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000
+#if __CUDA_ARCH__ >= 800
     constexpr int BK=16;
     constexpr bool weight=(mode==2);
     constexpr int pitch=weight ? 68 : 20;

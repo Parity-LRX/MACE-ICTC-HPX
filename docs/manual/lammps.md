@@ -55,7 +55,7 @@ flowchart TD
 
 `auto` 和 `speed` 均可在合格的完整本地图上使用冻结消息内核。整图计算时，`auto` 仅用完整模型预算之外的剩余显存分配首层矩工作区。分页时，单卡双层接收前缀以及单卡或 MPI 的多层检查点页可在满足条件时借用现有临时存储额度计算首层矩。额度不足时沿用原首层消息。双层 MPI 保留原首层消息和缓存。后续层在合格的单卡或 MPI 页上可使用紧凑接收内核，输入伴随仍覆盖全部 halo 行。节点归属、通信次数和交换次序不变。
 
-各内核独立检查 GPU 架构和模型条件。SM80 的默认内核选择以及其他设备可用的角基融合和读出见[冻结推理说明](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)。在所有 rank 启动前设置 `HPX_AUTO_MESSAGES=0`，可恢复此前的 `auto` 消息调度并关闭额外的整图检查。原生拓扑预算和 `HPX_NATIVE_SINGLE_DIRECT` 仍独立生效。
+各内核独立检查 GPU 架构和模型条件。消息内核的选择条件、角基融合和读出见[冻结推理说明](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)。在所有 rank 启动前设置 `HPX_AUTO_MESSAGES=0`，可恢复此前的 `auto` 消息调度并关闭额外的整图检查。原生拓扑预算和 `HPX_NATIVE_SINGLE_DIRECT` 仍独立生效。
 
 原生模型准备阶段在每个 rank 初始化 FP64 晶胞行列式所需的线性代数资源，随后才协商分页预算。
 

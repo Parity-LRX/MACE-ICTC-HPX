@@ -262,8 +262,6 @@ def test_prefix_page_transpose_and_budget(channels, depth, species, receivers):
     from mace_ictc.models.periodic.frozen_inference import FrozenInference
 
     device = _cuda()
-    if torch.cuda.get_device_capability(device) != (8, 0):
-        pytest.skip("Rolling first moments target SM80")
     model, table, specs, odd = _fixture(device, channels, 1, 3, depth, 64, 3)
     graph = _graph(device, species, edges=32768)
     graph._frozen_local = False
@@ -367,8 +365,7 @@ def test_prefix_ineligible_species_degree_and_precision():
         args = _fixture(device, 65, 2, degree, 3, width, order)
         assert moments.prepare_prefix(*args, graph, 5) is None
     args = _fixture(device, 65, 2, 3, 3, 64, 3)
-    if torch.cuda.get_device_capability(device) == (8, 0):
-        assert moments.prepare_prefix(*args, _graph(device, 4, edges=32768), 5) is not None
+    assert moments.prepare_prefix(*args, _graph(device, 4, edges=32768), 5) is not None
     assert moments.prepare_prefix(*args, graph, 0) is None
     assert moments.prepare_prefix(*args, graph, graph.num_atoms+1) is None
     with torch.inference_mode():

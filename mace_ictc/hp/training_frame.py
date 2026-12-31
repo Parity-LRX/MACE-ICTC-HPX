@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ..models.operator_plans import supports_triton_cuda
 from .periodic_graph import PeriodicGraph
 
 
@@ -25,7 +26,7 @@ def supports(plan):
     model = plan.model
     return (plan._accelerated_training and plan._spec.get("joint_adjoint")
             and plan._spec.get("fp64_training") and plan._species_linear_schedule == "batched"
-            and plan._device.type == "cuda" and torch.cuda.get_device_capability(plan._device) == (8,0)
+            and supports_triton_cuda(plan._device)
             and model.channels == 64 and model.ictd_fix_edge_lmax == 3
             and len(model.interactions) == 2 and model.interactions[1].input_lmax == 1
             and model.max_radius == 6.0 and plan._radial.cutoff == 6.0

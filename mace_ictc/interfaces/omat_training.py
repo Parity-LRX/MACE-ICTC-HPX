@@ -16,6 +16,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .._defaults import DEFAULT_RADIAL_LOWER_A
+from ..models.operator_plans import supports_triton_cuda
 
 
 @dataclass(frozen=True)
@@ -476,7 +477,7 @@ class OMatTrainHP(nn.Module):
         reasons = []
         if sample.device.type != "cuda" or sample.dtype != torch.float32:
             reasons.append("OMat training requires CUDA FP32")
-        elif torch.cuda.get_device_capability(sample.device) < (8, 0):
+        elif not supports_triton_cuda(sample.device):
             reasons.append("Generated OMat training requires SM80 or newer")
         tile = self.training_config.adjoint_tile or (64 if core.channels % 64 == 0 else 32)
         if core.channels % tile or not 1 <= core.ictd_fix_edge_lmax <= 3:

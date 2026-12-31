@@ -75,8 +75,7 @@ def test_frame_preserves_validation_and_unsupported_fallback():
             directed(plan,pos,cell,*inputs,device=pos.device)
     for p,c in ((pos,cell.repeat(2,1,1)), (pos,cell*0), (pos.clone().requires_grad_(),cell)):
         assert type(directed(plan,p,c,*args,device=p.device)) is PeriodicGraph
-    if torch.cuda.get_device_capability(pos.device)==(8,0):
-        assert supports(plan)
+    assert supports(plan) == (not torch.version.hip and torch.cuda.get_device_capability(pos.device) >= (8, 0))
     for field, value in (("channels",65),("channels",128),("ictd_fix_edge_lmax",2),
                          ("interactions",(None,None,None)),("max_radius",7.)):
         old=getattr(plan.model,field)

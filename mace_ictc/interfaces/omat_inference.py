@@ -16,6 +16,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .._defaults import DEFAULT_RADIAL_LOWER_A
+from ..models.operator_plans import supports_triton_cuda
 from .frozen_policy import constructor, fingerprint, getenv, omat_window_diagnostics, plan_call
 
 class FrozenOMat(nn.Module):
@@ -189,8 +190,8 @@ class OMatInference:
         if model.training or any(p.requires_grad for p in model.parameters()):
             raise ValueError("OMat inference requires frozen evaluation weights")
         sample = next(model.parameters())
-        if (sample.device != graph.device or sample.dtype != torch.float32 or not sample.is_cuda
-                or torch.cuda.get_device_capability(sample.device) < (8, 0)):
+        if (sample.device != graph.device or sample.dtype != torch.float32
+                or not supports_triton_cuda(sample.device)):
             raise ValueError("OMat inference requires matching FP32 CUDA model/graph on SM80 or newer")
         if mode not in ("auto", "table", "hidden", "live"):
             raise ValueError("mode must be auto, table, hidden or live")

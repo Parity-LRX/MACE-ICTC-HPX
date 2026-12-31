@@ -10,7 +10,7 @@ import torch
 
 def supports_triton_cuda(device: torch.device) -> bool:
     """Check the target device for the generated NVIDIA Triton kernels."""
-    return (device.type == "cuda" and torch.version.cuda is not None
+    return (device.type == "cuda" and torch.version.cuda is not None and not torch.version.hip
             and torch.cuda.get_device_capability(device) >= (8, 0))
 
 
@@ -147,8 +147,7 @@ def configure_mace_runtime_plan(model: torch.nn.Module, *, policy: str = "auto",
         layer.tp._generated_geometry_streaming=high and core.channels>=64
         tiled=(high and core.channels>=64 and
                ((training and (core.lmax<5 or cubic)) or
-                (not training and core.lmax==5 and
-                 not (cubic and high_l_device_capability==(8,9)))))
+                (not training and core.lmax==5)))
         layer.tp._generated_channel_tile=32 if tiled else 0
         counts["high_l_geometry"]+=int(layer.tp._generated_geometry_streaming)
     for module in core.modules():

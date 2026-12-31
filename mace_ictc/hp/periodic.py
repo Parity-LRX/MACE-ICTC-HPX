@@ -11,6 +11,15 @@ from .._defaults import DEFAULT_RADIAL_LOWER_A
 from .periodic_graph import PeriodicGraph
 
 
+# Limit the optional non-native cache of FP64 [channels, 64 * senders]
+# maps, one per angular degree and active receiver species.
+_FROZEN_SELECTOR_CACHE_BYTES = 64 << 20
+
+
+def _can_fold_selector(channels, degrees, species):
+    return 8 * channels * 64 * degrees * species**2 <= _FROZEN_SELECTOR_CACHE_BYTES
+
+
 def prepare_periodic(model, *, training=False, lower=None, intervals=None, degree=None,
                      adjoint_layout=None, joint_adjoint=True, training_workspace="default", page_edges=None,
                      bessel_basis: tuple[torch.Tensor, torch.Tensor] | None = None, auxiliary=None,
@@ -61,9 +70,8 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
     These schedules support any layer count accepted by the periodic evaluator;
     padding overflow retains grouped GEMMs.
     fp64_training=True uses FP64 bond geometry, radial jets and first-moment
-    projections while feature/message kernels remain FP32. When omitted,
-    direct first messages use FP64 preparation; other schedules retain the
-    established architecture-based precision choice. Direct training defaults
+    projections while feature/message kernels remain FP32. Training uses
+    FP64 preparation by default on all supported GPUs. Direct training defaults
     to a 0.05-Angstrom lower interpolation bound.
     fp64_first_projection may separately keep first-moment channel maps in
     FP32 while retaining FP64 geometry and radial preparation.
@@ -127,7 +135,6 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
         raise ValueError(". ".join(reasons))
     sample = next(model.parameters())
     exact = not training and intervals is None and degree is None
-    capability = torch.cuda.get_device_capability(sample.device)
     if type(native_inference) is not bool and native_inference != "auto":
         raise ValueError('native_inference must be True, False or "auto"')
     native_available = not training and not exact and not fp64_scalar_product
@@ -136,10 +143,8 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
     use_native = native_inference is True or (native_inference == "auto" and native_available)
     if lower is None:
         lower = DEFAULT_RADIAL_LOWER_A
-    has_channel_tail = model.channels % 32 != 0
-    fused_interpolation = (not training and not exact
-                           and (use_native or has_channel_tail or fp64_scalar_product or capability == (8, 9)))
-    fp64_inference = exact or fused_interpolation
+    fused_interpolation = not training and not exact
+    fp64_inference = not training
     if channel_projection not in ("auto", "legacy", "triton", "cublas"):
         raise ValueError("Expected channel_projection='auto', 'legacy', 'triton' or 'cublas'")
     if channel_projection != "auto" and not use_native:
@@ -204,11 +209,11 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
         raise ValueError("The auxiliary adapter supplies exactly two receiver normalizers")
     if fp64_scalar_product and not fp64_inference:
         raise ValueError("FP64 scalar contraction requires inference")
-    if (training or fp64_inference) and auxiliary is None and bessel_basis is None:
+    if auxiliary is None and bessel_basis is None:
         bessel_basis = getattr(model, "_mace_bessel_basis", None)
     if bessel_basis is not None:
         weights, prefactor = bessel_basis
-        if (not (training or fp64_inference) or weights.shape != (model.number_of_basis,) or prefactor.numel() != 1
+        if (weights.shape != (model.number_of_basis,) or prefactor.numel() != 1
                 or not weights.is_floating_point() or not prefactor.is_floating_point()
                 or not torch.isfinite(weights).all() or not torch.isfinite(prefactor).all()):
             raise ValueError("Expected finite source Bessel constants for training or FP64 inference")
@@ -241,20 +246,20 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
     if len(first_specs) != len(degrees):
         raise ValueError("The first interaction must emit every harmonic degree")
     if fp64_training is None:
-        fp64_training = training and (first_message_schedule == "direct" or has_channel_tail or capability == (8, 9))
+        fp64_training = training
     if fp64_first_projection is None:
         fp64_first_projection = fp64_training
     pack_channel_tail = (use_native and model.channels > 32 and model.channels % 32 == 1
                          and getenv("ICTC_HP_PACK_ADJOINT_TAIL") == "1")
     accelerated = (training and training_execution == "auto" and training_workspace == "default"
                    and joint_adjoint and adjoint_layout == "degree" and first_message_schedule == "direct")
-    fast_frame = (_training_frame and accelerated and fp64_training and capability == (8,0)
+    fast_frame = (_training_frame and accelerated and fp64_training
                   and model.channels == 64 and model.ictd_fix_edge_lmax == 3
                   and len(model.interactions) == 2 and model.interactions[1].input_lmax == 1
                   and (degree, intervals) in ((5,128), (3,768),(3,1536)) and species_linear_schedule == "batched")
     common = {"fp64_inference": fp64_inference, "fused_interpolation": fused_interpolation,
               "fp64_training": fp64_training, "fp64_first_projection": fp64_first_projection,
-              "fused_bond_geometry": (accelerated and fp64_training) or (not training and not fp64_inference),
+              "fused_bond_geometry": accelerated and fp64_training,
               "channel_tile": tile}
     if training:
         radial = live_radial.prepare(model, lower=lower, intervals=intervals, degree=degree,
@@ -281,11 +286,9 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
         if exact:
             common["auxiliary"] = auxiliary
             common["page_edges"] = page_edges if page_edges is not None else max(1, min(49152, (48 << 20)//(4*paths)))
-            later_dtype = torch.float32 if capability == (8, 9) else torch.float64
             common["radial_hidden_weights"] = tuple(
-                tuple(layer.fc[i].weight.detach().to(dtype=torch.float64 if index == 0 else later_dtype)
-                      for i in (0, 2, 4))
-                for index, layer in enumerate(model.interactions))
+                tuple(layer.fc[i].weight.detach().double() for i in (0, 2, 4))
+                for layer in model.interactions)
 
     specs = []
     for index, layer in enumerate(model.interactions[1:]):
@@ -293,13 +296,13 @@ def prepare_periodic(model, *, training=False, lower=None, intervals=None, degre
         projection = projection_plan(tp, tp._get_bond_projectors(sample.device, sample.dtype), sample.device, sample.dtype)
         if projection["keys"] != degrees:
             raise ValueError("Later interactions must use every harmonic degree")
-        # For Ada's C64, Lh=1, Le=3 bilayer, one receiver traversal can
-        # accumulate all 40 angular components without spilling. Keeping
+        # For the C64, Lh=1, Le=3 bilayer, one receiver traversal can
+        # accumulate all 40 angular components together. Keeping
         # those paths together avoids reloading each bond's topology,
         # harmonics and polynomial coordinates for separate path groups.
-        # Other devices and architectures retain the existing schedule.
+        # Other model shapes retain the existing schedule.
         accumulator_limit = 48 if (fast_frame and joint_available) or (
-            use_native and not training and not exact and capability == (8, 9)
+            use_native
             and model.channels == 64 and model.ictd_fix_edge_lmax == 3
             and len(model.interactions) == 2 and layer.input_lmax == 1
         ) else 24
@@ -483,7 +486,7 @@ class PeriodicPlan:
             if not first.use_self_connection and type(candidate) is ElementConditionedLinearSO3 and candidate.bias is None:
                 if self.training:
                     selector = candidate
-                else:
+                elif _can_fold_selector(first.channels, len(self._first_specs), len(rows)):
                     frozen_selector = candidate
         if direction is None:
             direction = vectors / distance[:, None].clamp_min(1e-8)

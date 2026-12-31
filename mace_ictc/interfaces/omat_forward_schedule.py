@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Optional SM80 forward schedule for the frozen OMat receiver warp.
+"""Optional SM80+ forward schedule for the frozen OMat receiver warp.
 
 The 65 angular scalars occupy 16 float4 packs and a scalar tail. Four
 warps each stage 30 incidences and their signed 64-bit routes, using
@@ -8,16 +8,13 @@ and 8 local bytes per thread at five resident blocks per SM. Resource
 usage is compiler dependent. This schedule leaves the adjoint unchanged.
 """
 
-import torch
-
+from ..models.operator_plans import supports_triton_cuda
 from ..models.generated_cartesian_message import _literal, _sum
 
 
 def supported(device, layout, columns):
     """Check the actual generated angular forms before choosing a kernel."""
-    return (device.type == "cuda" and not torch.version.hip
-            and torch.cuda.get_device_capability(device) == (8, 0)
-            and angular_layout(layout, columns))
+    return supports_triton_cuda(device) and angular_layout(layout, columns)
 
 
 def angular_layout(layout, columns):

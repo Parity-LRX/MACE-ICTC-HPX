@@ -48,7 +48,7 @@ GPU FP32 paths use IEEE FP32. Whole-model, TP/message, channel-GEMM and SC confi
 
 Ordinary periodic training defaults to `first_message_schedule="direct", species_linear_schedule="batched"`. Select `"moments"/"grouped"` together to restore the previous recipe, or change each independently. Frozen inference retains its `moments/grouped` defaults; the new training combination is not an inference switch.
 
-Direct first messages retain live radial coefficients and double backpropagation, with independent later-layer plans. Element grouping falls back when padded rows exceed twice the atom count. `fp64_training=True` selects FP64 geometry/radial coefficients/first moments while messages remain FP32. Direct training defaults to FP64 geometry/radial preparation and a 0.05 Å lower bound. Omitted precision flags under `moments` retain architecture-dependent choices. `fp64_first_projection=False` keeps geometry/radial FP64 but first channel projection FP32; otherwise it follows `fp64_training`.
+Direct first messages retain live radial coefficients and double backpropagation, with independent later-layer plans. Element grouping falls back when padded rows exceed twice the atom count. Both `direct` and `moments` training default to FP64 geometry and radial preparation with FP32 messages. Set `fp64_training=False` for FP32 preparation. Direct training defaults to a 0.05 Å lower bound. Under `moments`, the first channel projection follows `fp64_training` by default. Set `fp64_first_projection=False` to run just that projection in FP32.
 
 ## 1. Standalone edge tensor products
 
@@ -242,11 +242,13 @@ periodic = prepare_periodic(model)
 result = periodic.energy_and_forces(graph, pos, cell, stress=True)
 ```
 
-Both directions share radial/angular work. The first layer accumulates narrow radial features by receiver and sender species. Later layers evaluate the original radial network in physical-bond pages and accumulate receiver messages. Direct inference defaults to FP64 bond geometry, Bessel basis, first radial hidden states/projection, readouts and layer/cell energy sums. Later direct radial hidden layers use IEEE FP32 on SM89 and FP64 on other SMs. Energy/atomic energy are FP64 and forces are FP32. Half-bond stress uses tiled FP64 reductions with FP64 output `[B,3,3]`, while native frozen inference returns FP32 stress. Stress is a symmetric-strain derivative divided by volume. Add caller E0 in FP64.
+Both directions share radial/angular work. The first layer accumulates narrow radial features by receiver and sender species. Later layers evaluate the original radial network in physical-bond pages and accumulate receiver messages. Direct inference defaults to FP64 bond geometry, Bessel basis, first radial hidden states/projection, readouts and layer/cell energy sums. Later direct radial hidden layers also use FP64. Energy and atomic energy use FP64. Non-native forces follow the precision of `positions`. Native frozen inference returns FP32 forces. Half-bond stress uses tiled FP64 reductions with FP64 output `[B,3,3]`, while native frozen inference returns FP32 stress. Stress is a symmetric-strain derivative divided by volume. Add caller E0 in FP64.
 
 `page_edges` controls physical bonds per radial/TP page. Pages recompute Bessel/hidden values and share larger later-layer workspaces by output degree. `bessel_basis=(bessel_weights,prefactor)` retains source constants for matched comparisons; `fp64_scalar_product=True` also computes the final scalar contraction in FP64. `auxiliary(graph,distance)` can replace radial bases and supply two-layer receiver factors and atomic additions. Factors multiply fixed neighbor normalization; additions include their own scaling and use FP64.
 
-Explicit `degree/intervals` enables interpolation. Radial fits use source Bessel constants and IEEE FP32 polynomial evaluation; geometry, first channel projection, readout and energy sums remain FP64. Degrees 3/5/7 are supported, default 5. Explicit cubic inference defaults to 768 intervals; quintic/septic to 128. Non-explicit frozen interpolation defaults to 72. The first layer merges frozen receiver-species channel projections with angular projection/layout conversion. Bonds below `lower` trigger direct half-bond evaluation; the explicit default lower bound is 0.05 Å.
+Explicit `degree/intervals` enables interpolation. Radial fits use source Bessel constants and IEEE FP32 polynomial evaluation. Geometry, first channel projection, readout and energy sums remain FP64. Degrees 3/5/7 are supported, default 5. Explicit cubic inference defaults to 768 intervals and quintic/septic to 128. Non-explicit frozen interpolation defaults to 72. Bonds below `lower` trigger direct half-bond evaluation. The explicit default lower bound is 0.05 Å.
+
+With `native_inference=False`, interpolated inference caches up to 64 MiB of first-layer projections folded by active species pair. Above this limit, HPX applies the receiver-species channel map separately to avoid quadratic cache growth.
 
 Native ordinary LAMMPS uses 768 cubic intervals. Configure `radial_lower` after `native_periodic` and bind an input `index` variable for `-var` overrides. The updated C++ interface defaults to `degree_workspace auto`, enabling output-degree workspace reuse for ordinary hidden L≥2, C≥128 and C divisible by64. Projection `legacy` or `triton` disables an auto workspace; explicit yes/no retain their previous behavior. The dedicated Python `KokkosPeriodicHP` default remains False, with explicit None requesting auto, so an old bridge's omitted false keyword preserves its default off and explicit no. The new CLI auto default requires the matching rebuilt C++ binary. Generic `prepare_periodic` still defaults to False. See the [dedicated LAMMPS chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md#channel-projection-for-ordinary-models).
 
@@ -286,7 +288,7 @@ Frozen fits are built in FP64 layer/interval tiles and first-layer coefficients 
 
 New MACE conversions retain source Bessel constants, FP64 E0 and effective readout/scale/shift matrices. These are used while consistent with loaded weights. SC uses checkpoint couplings/path weights. Older checkpoints promote readouts at evaluation.
 
-CLI periodic training uses `--periodic-bonds --freeze-conv-tp-weight`, one GPU and complete unpadded edges. In Python, keep `model.train()`, prepare `training=True` and call `loss.backward(inputs=parameters)`. Messages use IEEE FP32; readout/sums use FP64. SM89 and tail-channel training additionally use FP64 geometry, fitting and first narrow projection. Each later interaction rebuilds its own live coefficients and retains its readout/parameters.
+CLI periodic training uses `--periodic-bonds --freeze-conv-tp-weight`, one GPU and complete unpadded edges. In Python, keep `model.train()`, prepare `training=True` and call `loss.backward(inputs=parameters)`. Messages use IEEE FP32; readout/sums use FP64. All supported GPUs use FP64 for geometry and radial fitting by default. The `moments` schedule also defaults to FP64 for the first narrow projection. Each later interaction rebuilds its own live coefficients and retains its readout/parameters.
 
 Ordinary periodic training defaults to `direct/batched`. Restore the previous recipe with:
 
@@ -409,7 +411,7 @@ configure_model(model, training=True, policy="generated", wide_channel_policy="a
 configure_model(model, training=True, policy="generated", wide_channel_policy="off")
 ```
 
-`high_l_policy="auto"` uses shared quadratic prefixes and sparse final couplings for L4/5 cor3, bounding monolithic cubic circuits. Cor2 retains circuits with degree splitting for training and L5-tail non-scalar inference. High-L C≥64 TP streams magnetic components. L4 training uses 32-channel tiles and inference its prior tiling; L5 cor2 training retains prior tiling and inference uses 32. L5 cor3 training uses 32; inference retains prior tiling on SM8.9 and uses 32 elsewhere. This selection was checked on 4090 D/A100 40 GB; actual benefit still depends on workload.
+`high_l_policy="auto"` uses shared quadratic prefixes and sparse final couplings for L4/5 cor3, bounding monolithic cubic circuits. Cor2 retains circuits with degree splitting for training and L5-tail non-scalar inference. High-L C≥64 TP streams magnetic components. L4 training uses 32-channel tiles and inference its prior tiling; L5 cor2 training retains prior tiling and inference uses 32. L5 cor3 training and inference use 32-channel tiles on all supported GPUs.
 
 Sparse cor3 controls block size by coefficients per row. Original learning weights are projected live; training weights are not cached or coefficients truncated. TP/external features remain Cartesian, while SC retains its bridge-U/independent CG-prefix implementation.
 
@@ -666,13 +668,11 @@ The optional degree layout requires eager CUDA FP32, hidden/edge L≤3 and `fuse
 
 ### Force-adjoint channel tiles
 
-`inference_adjoint_channel_tile="auto"` is default; explicit64 is also available. It tiles the frozen-gate first adjoint only when feature gradients are needed. First-layer geometry/gate adjoints and forward remain unchanged, with no extra intermediate buffers. Harmonic gradients reuse output storage; floating merge order can change.
+The default `inference_adjoint_channel_tile="auto"` selects channel tiles by workload on NVIDIA GPUs with compute capability 8.0 or later. It applies to frozen-gate first adjoints that require feature, geometry and gate gradients together. The forward pass, first-layer geometry and gate gradients, higher derivatives and parameter trainability remain unchanged. Harmonic gradients reuse the output buffer and may accumulate in a different order.
 
-Values are `"auto"`,0 (preceding schedule),32 and64. Auto disables itself for training; explicit32/64 cannot use `training=True`. The switch preserves trainability and higher-order fallbacks. Omitting it resets to auto;0 or reference clears tiles. Capacity/speed-oriented runs keep their respective gate budgets independently.
+Automatic tiling requires degree layout, streamed geometry, specialized adjoints, at least 4,096 edges, 128–256 channels and maximum input and output angular widths of 7. The policy selects 64 channels per tile when `ceil(C/32) * max(2*input_width + output_width + 3)` reaches 144. Other workloads retain the original schedule. This score estimates the number of live values in the kernel. Performance depends on the device and workload.
 
-The bounded auto rule currently targets A100/RTX 4090 D, degree layout, streamed geometry, role adjoints, E≥4096, C128–256 and maximum input/output angular widths 7 (L3). It selects 64 when the source-level live-value estimate `ceil(C/32) * max(2*input_width + output_width + 3)` is≥144. This estimate is not a hardware register count.
-
-Both devices use the same structural rule. Qualification permits up to 5% timing regression for C192 on 4090 D without relaxing memory/numerical limits. Ordinary 4090/other Ada devices are not in that automatic allowlist. Selection reads metadata without online tuning, allocation or synchronization; unknown devices/loads/widths keep the preceding route, and N changes reuse kernels. This inference tile rule is distinct from the broader native LAMMPS device support.
+Use `0` to disable tiling or `32` or `64` to set a fixed tile size. Training disables automatic tiling and rejects fixed tiles. Omitting the option on reconfiguration restores the default. Selection reads metadata without benchmarking, allocating device memory or synchronizing the GPU. Both cache budgets use the same tile policy.
 
 ### Frozen SC basis fusion and weight reuse
 

@@ -130,8 +130,6 @@ def test_full_and_capacity_windows(c, degree, width, radial, depth):
 @torch.no_grad()
 def test_owned_prefix_includes_rare_halo_senders(degree, width, radial):
     device = _cuda()
-    if torch.cuda.get_device_capability(device) != (8, 0):
-        pytest.skip("Rolling first moments target SM80")
     model, table, specs, odd = _fixture(device, 65, 1, degree, 4, width, radial,
                                         atomic_numbers=_VOCABULARY)
     graph, owned = _graph(device, 32768), 5

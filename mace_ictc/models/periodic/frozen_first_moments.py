@@ -18,6 +18,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from ..operator_plans import supports_triton_cuda
 from .frozen_c64_first import _buffer, _full_receivers, _receiver_pages, _strict
 
 
@@ -596,8 +597,7 @@ def prepare_prefix(model, table, first_specs, odd, graph, receivers, *,
         raise ValueError("First-moment page must be an integer in [1, 32768]")
     if scratch_bytes is not None and (type(scratch_bytes) is not int or scratch_bytes < 0):
         raise ValueError("Expected a nonnegative prefix scratch budget in bytes")
-    if (graph is None or graph.device.type != "cuda" or not _strict()
-            or torch.cuda.get_device_capability(graph.device) != (8, 0)
+    if (graph is None or not _strict() or not supports_triton_cuda(graph.device)
             or type(receivers) is not int or not 0 < receivers <= graph.num_atoms
             or graph.num_bonds < 16384 or not graph._species
             or not _buffer(graph._pointer, graph.device, torch.int64, (graph.num_atoms+1,))

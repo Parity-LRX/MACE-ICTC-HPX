@@ -292,25 +292,32 @@ def test_omat_live_route_retires_inactive_cache_before_allocating_and_keeps_acti
     from mace_ictc.interfaces.omat_deferred_node import PageFirstNodeState
     from mace_ictc.models import generated_direction_harmonics as angular
 
+    page, inactive_page = SimpleNamespace(core=1), SimpleNamespace(core=1)
     graph = PeriodicGraph._from_single_cell_half_bonds(
         torch.tensor([8, 12], device=cuda_device), torch.tensor([0], device=cuda_device),
         torch.tensor([1], device=cuda_device), torch.zeros(1, 3, device=cuda_device, dtype=torch.int32))
+    # Match set_topology for a one-owner page with one halo atom. This
+    # lightweight plan skips the constructor and has no full-local kernels.
+    graph._owned_nodes = page.core
+    graph._frozen_local = False
     plan = omat_inference.OMatInference.__new__(omat_inference.OMatInference)
     plan.graph = graph
+    plan.frozen_local = graph._frozen_local
+    plan.geometry = plan.direction_harmonics = None
     plan.model = SimpleNamespace(training=False, parameters=lambda: (),
         core=SimpleNamespace(ictd_fix_edge_lmax=0), interaction_scale=torch.ones((), device=cuda_device))
     plan.bank = SimpleNamespace(lower=.5)
     plan.energy_offsets = torch.zeros(2, device=cuda_device, dtype=torch.float64)
     owner = DomainCapacity.__new__(DomainCapacity)
     stage = owner.stage = _PageExchange(owner)
-    page, inactive_page = SimpleNamespace(core=1), SimpleNamespace(core=1)
     stage.phase, stage.page = "last", page
     stage.ids = torch.tensor([0, 1], device=cuda_device)
     stage.field = torch.ones(2, 2, device=cuda_device)
     owner.projected = torch.full((2, 2), 7., device=cuda_device)
-    exchange = DomainExchange(stage, 1)
+    exchange = DomainExchange(stage, page.core)
+    owned_mask = torch.arange(graph.num_atoms, device=cuda_device) < page.core
     backend = owner.backend = SimpleNamespace(graph=graph, plan=plan, feature_exchange=stage,
-        exchange=exchange, owned_mask=None, atom_offsets=None, total_offset=0.)
+        exchange=exchange, owned_mask=owned_mask, atom_offsets=None, total_offset=0.)
     owner._page_states = {id(page): PageTopologyState.capture(backend, stage.ids)}
     inactive_refs = _retain_inactive_omat_page(owner, inactive_page, cuda_device)
     owner._page_cache = dict(enabled=True, retained_bytes=4096, limit_bytes=1 << 20,
@@ -381,7 +388,12 @@ def test_omat_live_route_retires_inactive_cache_before_allocating_and_keeps_acti
         radius = torch.nextafter(radius, torch.full_like(radius, -float("inf") if side < 0 else float("inf")))
     positions = torch.zeros(2, 3, device=cuda_device, dtype=torch.float32)
     positions[1, 0] = radius
-    result = plan(positions, torch.eye(3, device=cuda_device)[None], feature_exchange=exchange)
+    cell = torch.eye(3, device=cuda_device)[None]
+    with pytest.raises(ValueError, match="Changed exchange ownership"):
+        plan(positions, cell, owned_mask=owned_mask, feature_exchange=DomainExchange(stage, graph.num_atoms))
+    assert events == []
+    result = plan(positions, cell, owned_mask=owned_mask, feature_exchange=exchange)
+    torch.testing.assert_close(result["energy"], radius.double()[None], rtol=0., atol=0.)
     assert result["forces"].shape == (2, 3)
     assert events == (["retire", "live"] if side < 0 else ["table"])
     assert_active_unchanged()

@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from ..operator_plans import supports_triton_cuda
 from ..species_linear import grouped_species_linear
 from ..indexing import wide_offsets
 from .native_launch import Launches, launch, supported as native_launch_supported
@@ -821,8 +822,7 @@ class FrozenInference:
         self._c64_first = None
         self._ordinary_receiver_specs = {}
         self._ordinary_forward_specs = {}
-        frozen_default = (sample.is_cuda and sample.dtype == torch.float32 and not torch.version.hip
-                          and torch.cuda.get_device_capability(sample.device) == (8, 0)
+        frozen_default = (sample.dtype == torch.float32 and supports_triton_cuda(sample.device)
                           and self.degree in (1, 2, 3) and len(model.interactions) >= 2
                           and table.degree == 3 and not model.training
                           and not any(p.requires_grad for p in model.parameters()))

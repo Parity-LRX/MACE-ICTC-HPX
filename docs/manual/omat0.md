@@ -224,6 +224,8 @@ prepared = training_model.prepare_training_graph(mace_batch)
 
 `radial_message_schedule='projected'` 是压缩路线的默认消息调度：先在 FP64 中用最终权重投影系数，再转为 FP32 系数库供共享的 HPX 多项式消息与混合伴随消费。其 `radial_projection_schedule='bounded'` 保持 FP64 构造与回传，按块生成宽投影并直接写入 FP32 系数库，避免整份宽 FP64 输出。回传先在 FP64 收缩投影，再将六个多项式阶的贡献汇回节点；最终权重梯度在各块的 FP64 累加结束后转回原 dtype。
 
+在 `training_execution='auto'` 下，若矩阵形状和分块预算符合要求，且 CUDA 驱动报告的 FP32 与 FP64 吞吐量之比为正且不超过 4，分块投影可使用专用 FP64 内核。比值较高或无法查询时，HPX 沿用通用的分块 FP64 路径。两条路径均以 FP64 累加。
+
 `radial_message_schedule='hidden'` 保留窄隐藏多项式的 FP64 系数 `[cells,6,H]`，逐半键以 FP64 Horner 求值后转为 FP32 隐藏值 `[E,H]`，再与当前 canonical FP32 最终投影权重交给既有 paired `Message`。这条路线不构造宽投影系数库；普通与混合反传的系数梯度保持 FP64。`radial_projection_schedule` 和 `radial_projection_chunk_bytes` 只对 `projected` 生效。两种消息调度都逐次重建 live 系数，不跨优化器步缓存学习到的激活或系数。
 
 固定基缓存检测参数、buffer、元素编号、设备、dtype 和网格设置的变化。可训练参数或可微 buffer 不进入固定缓存。
@@ -359,7 +361,7 @@ plan = prepare_omat_inference(
 
 合格的完整本地图默认启用冻结节点、首层投影、第二层消息、层间桥接及读出融合，`auto` 与 `speed` 共用相同内核。窄表及原始径向路径也可使用冻结节点融合。多元素窗口在原有临时额度内合并发送元素，默认目标为每窗口8种，并相应缩小接收行数；`HPX_OMAT_FIRST_SENDER_SPAN=0` 恢复原窗口形状。真正的所有权页、halo 和通信计划保留原节点页、预算和执行次序。
 
-当 C128 完整图使用投影径向表、发送元素可由一个窗口覆盖且逐角阶节点与末层融合均可用时，默认将接收元素映射折叠入首层窗口。SM80 上满足末层融合和前向驻留条件时，还会按接收元素的稳定顺序访问节点，输出仍按原节点编号写回。折叠常量和排序索引同时计入原首层窗口与末层驻留预算。`HPX_OMAT_WINDOW_FOLD=0` 和 `HPX_OMAT_RECEIVER_ORDER=0` 可分别关闭这两项；仅恢复原发送跨度不一定关闭折叠和排序。更多元素超出这些条件时使用原有有界窗口、窄表或直接径向路径。`diagnostics()` 的 `window_fold`、`receiver_order` 反映实际安装状态，`first_moment_window` 给出当前安装窗口的尺寸；短键临时回退不改写这份计划信息。
+当 C128 完整图使用投影径向表、发送元素可由一个窗口覆盖且逐角阶节点与末层融合均可用时，默认将接收元素映射折叠入首层窗口。SM80 及以上设备满足末层融合和前向驻留条件时，还会按接收元素的稳定顺序访问节点，输出仍按原节点编号写回。折叠常量和排序索引同时计入原首层窗口与末层驻留预算。`HPX_OMAT_WINDOW_FOLD=0` 和 `HPX_OMAT_RECEIVER_ORDER=0` 可分别关闭这两项；仅恢复原发送跨度不一定关闭折叠和排序。更多元素超出这些条件时使用原有有界窗口、窄表或直接径向路径。`diagnostics()` 的 `window_fold`、`receiver_order` 反映实际安装状态，`first_moment_window` 给出当前安装窗口的尺寸；短键临时回退不改写这份计划信息。
 
 `HPX_PRETRAINED_FUSION=0` 关闭自动融合配置，已有显式低层开关继续生效。`HPX_OMAT_NODE_PAGE` 只覆盖完整本地图的默认节点行数，显式 Python `node_page` 优先。邻居图或元素改变后重新绑定；自动解析的完整本地图页不会沿用到后续所有权页。配置在准备时按计划保存，不修改进程环境，也不进入训练路径。统一 Python 入口的 `diagnostics()['frozen_fusion']` 报告实际安装的节点算子和层间融合。
 
