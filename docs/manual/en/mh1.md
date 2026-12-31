@@ -1,10 +1,10 @@
 # MACE-MH-1: Inference, Fine-Tuning and LAMMPS Deployment
 
-English · [简体中文](../mh1.md) · [Manual](README.md) · [LAMMPS options](lammps.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md) · [Manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) · [LAMMPS options](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md)
 
 This chapter covers the dedicated **MACE-MH-1** workflow in HPX. The foundation adapter retains MH-1's nonlinearities, element embeddings, radial functions, normalization, ZBL and readout heads. Load the original `.model` or a complete fine-tuned native model.
 
-For a complete single cell, start frozen inference with [`prepare_inference` / `mff-infer`](inference.md), selecting `model_kind="mh1", head="omat_pbe"`. One tile reuses the original MH-1 fast path. For two-layer models, larger pages retain complete two-hop geometry while updating owners and one-hop neighbors in layer one, then owners in layer two. The dedicated `prepare_mh1_inference` dictionary API below and the training workflow retain their existing contracts.
+For a complete single cell, start frozen inference with [`prepare_inference` / `mff-infer`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md), selecting `model_kind="mh1", head="omat_pbe"`. One tile reuses the original MH-1 fast path. For two-layer models, larger pages retain complete two-hop geometry while updating owners and one-hop neighbors in layer one, then owners in layer two. The dedicated `prepare_mh1_inference` dictionary API below and the training workflow retain their existing contracts.
 
 ## 1. Choose an entry point
 
@@ -21,7 +21,7 @@ The ordinary ICTC `mff-train --resume-checkpoint` accepts a different checkpoint
 
 ## 2. Install and inspect a checkpoint
 
-Use the environment and caches from [installation](installation.md). Run in an allocated GPU environment with `.[hp,train,conversion]` installed, and obtain MH-1 weights under the provider's terms.
+Use the environment and caches from [installation](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md). Run in an allocated GPU environment with `.[hp,train,conversion]` installed, and obtain MH-1 weights under the provider's terms.
 
 ```python
 import torch
@@ -190,9 +190,9 @@ The cache retains fixed basis information; learned network values are evaluated 
 
 The lower-level `prepare_mh1_training` function also exposes `tabulate_radial=False` for direct radial-basis evaluation. This keyword belongs to that function, not to `FoundationTrainHP.prepare_training_graph`.
 
-From `0.2.17.dev16`, inference and table-based training default to `min_bond_A=0.05` Angstrom. Pass `min_bond_A=0.5` explicitly when preparing a plan to retain the previous lower bound. Bonds below the selected bound retain original-radial fallback.
+Inference and table-based training default to `min_bond_A=0.05` Angstrom. Pass `min_bond_A=0.5` explicitly when preparing a plan to retain the previous lower bound. Bonds below the selected bound retain original-radial fallback.
 
-Starting with `0.2.17.dev15`, MH-1 training fuses density normalization, residual addition and their first/mixed second pullbacks by default. Radial-network FP64 value, slope and curvature maps use separate GEMMs sharing one promoted live weight, avoiding a retained concatenated input copy. These defaults apply independently of element and atom counts. The complete element library, canonical parameters and checkpoint format are retained; learned radial coefficients are rebuilt from current parameters every step.
+MH-1 training fuses density normalization, residual addition and their first/mixed second pullbacks by default. Radial-network FP64 value, slope and curvature maps use separate GEMMs sharing one promoted live weight, avoiding a retained concatenated input copy. These defaults apply independently of element and atom counts. The complete element library, canonical parameters and checkpoint format are retained; learned radial coefficients are rebuilt from current parameters every step.
 
 The schedules can be selected independently with `FoundationTrainingConfig`. To restore the earlier normalization and stacked linear implementation for diagnostics or an existing workflow:
 
@@ -269,14 +269,14 @@ pair_style mff/torch/kk 6.0 cuda native_periodic model_kind mh1 head omat_pbe &
 pair_coeff * * /models/mh1-finetuned.model Li P S
 ```
 
-Use the actual checkpoint cutoff and LAMMPS atom-type element order. See the [complete example](../../../examples/lammps/README.en.md) for integration, per-atom energy, global pressure and restart. Launch on one GPU:
+Use the actual checkpoint cutoff and LAMMPS atom-type element order. See the [complete example](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md) for integration, per-atom energy, global pressure and restart. Launch on one GPU:
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0
 bash "$HPX_ROOT/examples/lammps/run_rank.sh" "$HPX_LMP" -in in.mh1
 ```
 
-Use one MPI rank per GPU and `mpi_mode layer` for layer-wise feature/adjoint exchange. See [MPI deployment](multi_gpu.md) for allocation and binding. `radial_bank auto/full/compact` is an MH-1 pair option; ordinary-model `degree_workspace` is not an MH-1 memory control.
+Use one MPI rank per GPU and `mpi_mode layer` for layer-wise feature/adjoint exchange. See [MPI deployment](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md) for allocation and binding. `radial_bank auto/full/compact` is an MH-1 pair option; ordinary-model `degree_workspace` is not an MH-1 memory control.
 
 ## 10. Validation and common issues
 
@@ -287,4 +287,4 @@ Use one MPI rank per GPU and `mpi_mode layer` for layer-wise feature/adjoint exc
 - `ScriptFunction cannot be pickled`: handle the compatibility field on a native model copy as above, retaining the source checkpoint.
 - Multi-rank boundary forces differ: compare the same structure and inspect owned energy, feature exchange and ghost-force return.
 
-The existing 4090 checks cover MH-1 native single/two-rank inference and dynamic graphs; see [validation](validation.md). This chapter's additional workflow also passed on the 4090: FP64 reference comparison, two synthetic-target force-loss steps, parameter/optimizer recovery, complete `.model` serialization/reloading, and a LAMMPS run with the fine-tuned model. These interface checks do not establish physical accuracy or training convergence.
+The existing 4090 checks cover MH-1 native single/two-rank inference and dynamic graphs; see [validation](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/validation.md). This chapter's additional workflow also passed on the 4090: FP64 reference comparison, two synthetic-target force-loss steps, parameter/optimizer recovery, complete `.model` serialization/reloading, and a LAMMPS run with the fine-tuned model. These interface checks do not establish physical accuracy or training convergence.

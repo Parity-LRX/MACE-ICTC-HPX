@@ -1,10 +1,10 @@
 # MACE-OMat-0：训练、推理、权重与 LAMMPS
 
-[返回说明书](README.md) · [English](en/omat0.md) · [LAMMPS 参数](lammps.md)
+[返回说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md) · [English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md) · [LAMMPS 参数](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)
 
 本章说明 **MACE-OMat-0** 的完整工作流：检查原始模型，使用 HPX 半键算子微调原始参数并保存权重，再建立 HPX 冻结推理计划，最后交给 `mff/torch/kk native_periodic`。
 
-完整单胞的默认冻结入口为 [`prepare_inference` / `mff-infer`](inference.md)，设置 `model_kind="omat"`。单块复用原 OMat 快路径。双层模型的大图分页保留完整两跳几何，第一层只更新中心原子及其一跳邻居，第二层只更新中心原子。`mff-omat-infer` 同样默认 auto，并保留专用径向和内部工作区选项。下文的 `load_omat` / `prepare_omat_inference` 作为模型级接口继续有效。
+完整单胞的默认冻结入口为 [`prepare_inference` / `mff-infer`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)，设置 `model_kind="omat"`。单块复用原 OMat 快路径。双层模型的大图分页保留完整两跳几何，第一层只更新中心原子及其一跳邻居，第二层只更新中心原子。`mff-omat-infer` 同样默认 auto，并保留专用径向和内部工作区选项。下文的 `load_omat` / `prepare_omat_inference` 作为模型级接口继续有效。
 
 ## 1. 两条执行路径
 
@@ -22,7 +22,7 @@
 
 ## 2. 支持的模型和环境
 
-安装、缓存与设备构建见[安装章节](installation.md)，Python 依赖使用 `.[hp,train,conversion]`。本章的 HPX 冻结适配器覆盖：
+安装、缓存与设备构建见[安装章节](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md)，Python 依赖使用 `.[hp,train,conversion]`。本章的 HPX 冻结适配器覆盖：
 
 - 单 head、两层 density interaction 的 `ScaleShiftMACE`。
 - 第一层 `RealAgnosticDensityInteractionBlock`，第二层 `RealAgnosticDensityResidualInteractionBlock`。
@@ -170,7 +170,7 @@ loader = DataLoader(dataset, batch_size=16, collate_fn=dataset.collate_fn)
 
 已有自定义原始有向批次继续兼容，其实际路径为 `directed`；要省去拼批和传输开销，需要切换至上述默认数据入口。手工 `OMatTrainingTopology.from_mace` 和显式 `topology=` 接口仍有效。显式快照与批次内快照冲突时会报错。所有径向值和门控仍由当前坐标与当前权重重新求值。
 
-完整的命令行训练示例在 [`examples/omat_training.py`](../../examples/omat_training.py)：
+完整的命令行训练示例在 [`examples/omat_training.py`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/omat_training.py)：
 
 ```sh
 python examples/omat_training.py --checkpoint /models/mace-omat-0-medium.model \
@@ -383,7 +383,7 @@ CLI 当前读取 FP32 位置/晶胞。与 Python 逐值对照时使用相同 FP3
 
 ## 10. LAMMPS 单/多 GPU 部署
 
-先按[构建章节](installation.md)准备专用接口，不要求 `.pt2` 导出。下面保存为 `in.omat0`，以类型顺序为 O、Mg 的 `system.data` 为例：
+先按[构建章节](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md)准备专用接口，不要求 `.pt2` 导出。下面保存为 `in.omat0`，以类型顺序为 O、Mg 的 `system.data` 为例：
 
 ```lammps
 units metal
@@ -414,9 +414,9 @@ export CUDA_VISIBLE_DEVICES=0
 bash "$HPX_ROOT/examples/lammps/run_rank.sh" "$HPX_LMP" -in in.omat0
 ```
 
-多卡使用每 GPU 一个 rank、默认 `mpi_mode layer`，按[绑定说明](multi_gpu.md)分配设备。原生接口返回含 E0/ZBL 的 FP64 能量、力、每原子能和全局 virial；LAMMPS 压力为 bar。`compute stress/atom` 当前不支持。不要把一张 GPU 上的两个功能测试 rank 当作多卡效率结果。
+多卡使用每 GPU 一个 rank、默认 `mpi_mode layer`，按[绑定说明](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md)分配设备。原生接口返回含 E0/ZBL 的 FP64 能量、力、每原子能和全局 virial；LAMMPS 压力为 bar。`compute stress/atom` 当前不支持。不要把一张 GPU 上的两个功能测试 rank 当作多卡效率结果。
 
-完整 NVE/NVT/NPT、邻居更新和二进制重启见[运行示例](../../examples/lammps/README.md)与[接口专章](lammps.md)。重启仍需原 `.model` 和相同 pair 参数，不重抽速度。
+完整 NVE/NVT/NPT、邻居更新和二进制重启见[运行示例](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.md)与[接口专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)。重启仍需原 `.model` 和相同 pair 参数，不重抽速度。
 
 ## 11. 验证与错误定位
 
@@ -430,4 +430,4 @@ bash "$HPX_ROOT/examples/lammps/run_rank.sh" "$HPX_LMP" -in in.omat0
 - 换图/更新权重后值不对：刷新图或重建冻结计划。
 - 保存 `.model` 报 ScriptFunction：使用原生模型副本并处理本章的兼容字段。
 
-HPX 训练、拓扑批量组装、恢复、完整模型保存及更新权重的冻结推理/LAMMPS 流程在4090验证；具体判据与覆盖见[验证章节](validation.md)。此前推理 `live` 路线的舍入观察单独保留。示例训练不用于报告材料精度或收敛，也不替代真实体系稳定性检查。
+HPX 训练、拓扑批量组装、恢复、完整模型保存及更新权重的冻结推理/LAMMPS 流程在4090验证；具体判据与覆盖见[验证章节](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/validation.md)。此前推理 `live` 路线的舍入观察单独保留。示例训练不用于报告材料精度或收敛，也不替代真实体系稳定性检查。

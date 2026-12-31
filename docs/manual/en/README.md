@@ -1,6 +1,6 @@
 # MACE-ICTC-HPX User Manual
 
-English · [简体中文](../README.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md)
 
 HPX stands for **High Performance Extreme**. This manual covers installation, model preparation, Python training and inference, and the dedicated LAMMPS GPU interface for atomistic simulation.
 
@@ -10,19 +10,19 @@ The repository is named `MACE-ICTC-HPX`. The pip distribution remains `ictc-o3-h
 
 | Document | Contents |
 |---|---|
-| [Installation and build](installation.md) | Python, CUDA/SM targets, the LAMMPS installer, Kokkos/LibTorch and embedded Python |
-| [Python, training and model preparation](python.md) | Operators, periodic graphs, force-loss double backpropagation, training CLI, MACE conversion and OMat inputs |
-| [Default dynamic inference and capacity scheduling](inference.md) | Unified ordinary/OMat-0/MH-1 entry point, full-graph/rolling execution and speed/prefix overrides |
-| **[MACE-MH-1: inference, fine-tuning and deployment](mh1.md)** | Inspecting heads/elements, dedicated Python APIs, training recovery, complete model packaging and LAMMPS |
-| **[MACE-OMat-0: training, inference and deployment](omat0.md)** | HPX half-bond parameter training, frozen inference, recovery, complete weights and LAMMPS |
-| [Dedicated LAMMPS interface](lammps.md) | Complete `native_periodic` usage and options, model families, energy/forces/pressure, MD and restart |
-| [MPI, multiple GPUs and large systems](multi_gpu.md) | One rank per GPU, binding, Slurm, halos, communication, memory and load balance |
-| [Troubleshooting](troubleshooting.md) | Build, model, input, communication and numerical errors |
-| [Validation and reproduction](validation.md) | Tested examples, dynamic neighbors, energy accumulation and restart checks |
-| [Complete Python API reference](../../HP_API.en.md) | Parameters, layouts, derivative coverage and advanced schedules |
+| [Installation and build](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md) | Python, CUDA/SM targets, the LAMMPS installer, Kokkos/LibTorch and embedded Python |
+| [Python, training and model preparation](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/python.md) | Operators, periodic graphs, force-loss double backpropagation, training CLI, MACE conversion and OMat inputs |
+| [Default dynamic inference and capacity scheduling](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md) | Unified ordinary/OMat-0/MH-1 entry point, full-graph/rolling execution and speed/prefix overrides |
+| **[MACE-MH-1: inference, fine-tuning and deployment](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md)** | Inspecting heads/elements, dedicated Python APIs, training recovery, complete model packaging and LAMMPS |
+| **[MACE-OMat-0: training, inference and deployment](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md)** | HPX half-bond parameter training, frozen inference, recovery, complete weights and LAMMPS |
+| [Dedicated LAMMPS interface](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md) | Complete `native_periodic` usage and options, model families, energy/forces/pressure, MD and restart |
+| [MPI, multiple GPUs and large systems](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md) | One rank per GPU, binding, Slurm, halos, communication, memory and load balance |
+| [Troubleshooting](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/troubleshooting.md) | Build, model, input, communication and numerical errors |
+| [Validation and reproduction](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/validation.md) | Tested examples, dynamic neighbors, energy accumulation and restart checks |
+| [Complete Python API reference](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/HP_API.en.md) | Parameters, layouts, derivative coverage and advanced schedules |
 
-For a first deployment, read the installation chapter and run the [complete LAMMPS example](../../../examples/lammps/README.en.md). With an existing model and LAMMPS binary, start with the [dedicated interface](lammps.md). MH-1 users can go directly to its [model-specific chapter](mh1.md).
-OMat-0 users can go directly to the [OMat-0 chapter](omat0.md), which distinguishes native training from frozen HPX inference.
+For a first deployment, read the installation chapter and run the [complete LAMMPS example](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md). With an existing model and LAMMPS binary, start with the [dedicated interface](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md). MH-1 users can go directly to its [model-specific chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md).
+OMat-0 users can go directly to the [OMat-0 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md), which distinguishes native training from frozen HPX inference.
 
 ## Terminology
 
@@ -49,9 +49,9 @@ OMat-0 users can go directly to the [OMat-0 chapter](omat0.md), which distinguis
 | Ordinary ICTC training/fine-tuning | `mff-train` or periodic training APIs | ICTC checkpoints and energy/force training |
 | Ordinary MACE conversion | `mff-convert-mace` | ICTC `.pth` with architecture and E0 metadata |
 | Dynamic ordinary-model energy/forces | `prepare_periodic` | Current positions, cells and reciprocal neighbor graphs |
-| MH-1 inference/fine-tuning | `prepare_mh1_inference` / `FoundationTrainHP` | Native MH-1 checkpoints; see the [MH-1 chapter](mh1.md) |
+| MH-1 inference/fine-tuning | `prepare_mh1_inference` / `FoundationTrainHP` | Native MH-1 checkpoints; see the [MH-1 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md) |
 | OMat `.model` inference in Python | `load_omat`, `prepare_omat_inference`, or `mff-omat-infer` | Total energy, interaction energy and forces |
-| HPX fine-tuning of native OMat weights | `OMatTrainHP` / `prepare_omat_training` | Canonical parameters, explicit half bonds and mixed second backward; see [OMat-0](omat0.md) |
+| HPX fine-tuning of native OMat weights | `OMatTrainHP` / `prepare_omat_training` | Canonical parameters, explicit half bonds and mixed second backward; see [OMat-0](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md) |
 | Native HPX GPU inference in LAMMPS | `mff/torch/kk ... native_periodic` | Supported checkpoints loaded directly, without a `.pt2` export |
 | Existing `.pt2` / TorchScript deployment | Exported-core mode of `mff/torch` or `mff/torch/kk` | The existing export workflow and metadata |
 
@@ -83,7 +83,7 @@ The initialized weights in these examples test interface connectivity. Productio
 
 ## Minimal native LAMMPS input
 
-Build LAMMPS with `MFF_ENABLE_PERIODIC_HP` as described in [installation](installation.md), then use:
+Build LAMMPS with `MFF_ENABLE_PERIODIC_HP` as described in [installation](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md), then use:
 
 ```lammps
 units metal

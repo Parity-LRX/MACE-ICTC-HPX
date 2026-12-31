@@ -1,8 +1,8 @@
 # 验证范围与复现
 
-[English](en/validation.md) · 简体中文
+[English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/validation.md) · 简体中文
 
-[返回说明书](README.md) · [安装](installation.md) · [LAMMPS](lammps.md)
+[返回说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md) · [安装](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md) · [LAMMPS](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)
 
 本章记录本说明书配套示例的功能验证口径。内部 benchmark 脚本、模型权重、性能扫描和原始结果继续单独保存，公开库只包含运行说明与使用示例。
 
@@ -27,7 +27,7 @@
 
 ## 2. 从干净构建开始
 
-按[安装章节](installation.md)使用独立的 LAMMPS 源码副本、build 目录、Python 环境和缓存，检查：
+按[安装章节](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md)使用独立的 LAMMPS 源码副本、build 目录、Python 环境和缓存，检查：
 
 1. 安装器 dry-run 不写入目标源码。
 2. `--apply` 保存变更文件的备份并登记 package。
@@ -50,13 +50,13 @@ python examples/periodic_model.py --channels 64 --layers 2 --lmax 2 --steps 1
 
 周期示例检查能量 dtype 为 FP64、力损失反传到可训练参数、梯度有限，并在移动原子后替换邻居图再次求力和应力。演示目标是构造的 loss，不能据此报告模型物理精度或训练收敛。
 
-LAMMPS 演示模型由 [prepare_demo.py](../../examples/lammps/prepare_demo.py) 创建。使用双层 C65/L1、三层 C128/L1 和双层 C48/L3 检查非32整除通道、多层及不同角阶；配置均为 correlation=3、edge L=3、cutoff=6Å。
+LAMMPS 演示模型由 [prepare_demo.py](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/prepare_demo.py) 创建。使用双层 C65/L1、三层 C128/L1 和双层 C48/L3 检查非32整除通道、多层及不同角阶；配置均为 correlation=3、edge L=3、cutoff=6Å。
 
 `create_model` 的生成式算子支持与冻结原生显式伴随的覆盖是两套检查。周期 Python 示例使用 `native_inference='auto'`；LAMMPS 演示 checkpoint 从普通 MACE 转换并使用其原生适配器。不要把通用工厂模型的成功运行直接解释为某个冻结快路径已被强制启用。
 
 ## 4. LAMMPS 检查矩阵
 
-按[可运行示例](../../examples/lammps/README.md)分别检查：
+按[可运行示例](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.md)分别检查：
 
 | 维度 | 内容 |
 |---|---|
@@ -102,11 +102,11 @@ step, id, type, x/y/z, vx/vy/vz, ix/iy/iz, energy, fx/fy/fz
 
 ## 8. 新增 MH-1 专章验证
 
-[MH-1 专章](mh1.md)的8项额外检查全部在同一4090通过：冻结能量/力与 virial、原模型 FP64 对照、训练覆盖、两步力损失反传、参数/优化器恢复、原生 `.model` 重载和微调权重 LAMMPS 运行。恢复参数逐项相同，求值差异按既有 FP32 预算验收。训练目标为接口验证构造，不是材料训练成绩。
+[MH-1 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md)的8项额外检查全部在同一4090通过：冻结能量/力与 virial、原模型 FP64 对照、训练覆盖、两步力损失反传、参数/优化器恢复、原生 `.model` 重载和微调权重 LAMMPS 运行。恢复参数逐项相同，求值差异按既有 FP32 预算验收。训练目标为接口验证构造，不是材料训练成绩。
 
 ## 9. 新增 OMat-0 专章验证
 
-[OMat-0 专章](omat0.md)使用官方 OMat-0 medium 完整元素权重，在同一4090的8原子 MgO 周期结构上验证。使用微扰位置和有非零 ZBL 的键长，构造目标完成两步原生 MACE 力损失训练，然后用这份更新后的权重继续检查：
+[OMat-0 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md)使用官方 OMat-0 medium 完整元素权重，在同一4090的8原子 MgO 周期结构上验证。使用微扰位置和有非零 ZBL 的键长，构造目标完成两步原生 MACE 力损失训练，然后用这份更新后的权重继续检查：
 
 - 标准 ZBL 逐条有向边能量先转 FP64，再归约到接收原子；与逐边独立求值的 FP64 求和一致，力和参数混合导数通过检查。
 - 原生参数及 state key 保持不变；正常返回和异常返回后均移除临时 hooks。

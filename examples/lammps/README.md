@@ -1,8 +1,8 @@
 # HPX 原生 LAMMPS 示例
 
-[English](README.en.md) · 简体中文 · [MH-1 专章](../../docs/manual/mh1.md)
+[English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md) · 简体中文 · [MH-1 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md)
 
-这些示例演示 `mff/torch/kk native_periodic`。完整说明见 [LAMMPS 专用接口](../../docs/manual/lammps.md)；编译见[安装章节](../../docs/manual/installation.md)。
+这些示例演示 `mff/torch/kk native_periodic`。完整说明见 [LAMMPS 专用接口](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)；编译见[安装章节](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md)。
 
 ## 1. 准备环境和路径
 
@@ -110,7 +110,7 @@ mpiexec -np 2 bash "$HPX_ROOT/examples/lammps/run_rank.sh" "$HPX_LMP" \
   -var data /data/system.data -var model /models/model.pth -var elements 'O Mg'
 ```
 
-只使用已分配给当前任务的设备。Slurm 和逐任务 GPU 掩码说明见 [MPI 章节](../../docs/manual/multi_gpu.md)。
+只使用已分配给当前任务的设备。Slurm 和逐任务 GPU 掩码说明见 [MPI 章节](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md)。
 
 ## 7. 输入参数覆盖
 
@@ -124,4 +124,4 @@ mpiexec -np 2 bash "$HPX_ROOT/examples/lammps/run_rank.sh" "$HPX_LMP" \
 ... -var radial_lower 0.6
 ```
 
-这两个省略号是对上一条完整启动命令追加参数的示意，不能作为独立 shell 命令执行。所有原生 pair 选项的适用范围见[参数表](../../docs/manual/lammps.md#5-原生选项完整参考)。
+这两个省略号是对上一条完整启动命令追加参数的示意，不能作为独立 shell 命令执行。所有原生 pair 选项的适用范围见[参数表](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md#5-原生选项完整参考)。

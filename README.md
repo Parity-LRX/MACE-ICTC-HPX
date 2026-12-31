@@ -13,19 +13,19 @@ graph-message aggregation, direction harmonics, symmetric contractions,
 channel operations, energy/force/stress training, dynamic LAMMPS deployment, and AOTInductor
 export.
 
-**[English user manual](docs/manual/en/README.md)** · **[详细中文说明书](docs/manual/README.md)**
+**[English user manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md)** · **[详细中文说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md)**
 
 The manual covers installation, Python training
 and inference, model conversion, every native LAMMPS option, MPI/GPU binding,
 restart, and troubleshooting. Start with the
-[LAMMPS dedicated interface](docs/manual/en/lammps.md) and
-[runnable LAMMPS examples](examples/lammps/README.en.md) for MD deployment.
+[LAMMPS dedicated interface](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md) and
+[runnable LAMMPS examples](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md) for MD deployment.
 
-**MACE-MH-1: [English guide](docs/manual/en/mh1.md) · [中文专章](docs/manual/mh1.md)**
+**MACE-MH-1: [English guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md) · [中文专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md)**
 covers model/head inspection, dynamic inference, force/stress fine-tuning, recovery,
 complete native model packaging and single/multiple GPU LAMMPS deployment.
 
-**MACE-OMat-0: [English guide](docs/manual/en/omat0.md) · [中文专章](docs/manual/omat0.md)**
+**MACE-OMat-0: [English guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md) · [中文专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md)**
 covers HPX half-bond fine-tuning of canonical parameters, frozen inference, weight recovery,
 complete model saving and LAMMPS deployment, with the training/inference
 boundaries stated explicitly.
@@ -267,8 +267,11 @@ Use an isolated environment with a compatible CUDA-enabled PyTorch build:
 ```bash
 git clone https://github.com/Parity-LRX/MACE-ICTC-HPX.git
 cd MACE-ICTC-HPX
-python -m pip install -e '.[hp,train]'
+python -m pip install -e '.[hp,train,conversion]'
 ```
+
+The `conversion` extra installs `mace-torch` for native MACE checkpoints.
+For ordinary ICTC models alone, `.[hp,train]` is sufficient.
 
 The validated runtime includes PyTorch 2.7.1 with CUDA, Triton 3.3.1, and e3nn
 0.5.9. CUDA tensor-product JIT compilation also requires a compatible CUDA
@@ -304,16 +307,16 @@ python examples/model.py --lmax 3 --layers 3 --layout packed
 python examples/periodic_model.py --channels 65 --layers 2 --steps 2
 ```
 
-- [Full operator and whole-network API](docs/HP_API.en.md)
-- [Operator example](examples/operators.py)
-- [Whole-network example](examples/model.py)
-- [Periodic force-training and inference example](examples/periodic_model.py)
-- [MH-1 inference, fine-tuning and deployment](docs/manual/en/mh1.md)
-- [OMat-0 training, inference and deployment](docs/manual/en/omat0.md)
-- [LAMMPS installation and build](docs/manual/en/installation.md)
-- [LAMMPS native interface and all options](docs/manual/en/lammps.md)
-- [MPI, multi-GPU and large systems](docs/manual/en/multi_gpu.md)
-- [Validation scope](docs/manual/en/validation.md)
+- [Full operator and whole-network API](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/HP_API.en.md)
+- [Operator example](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/operators.py)
+- [Whole-network example](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/model.py)
+- [Periodic force-training and inference example](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/periodic_model.py)
+- [MH-1 inference, fine-tuning and deployment](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md)
+- [OMat-0 training, inference and deployment](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md)
+- [LAMMPS installation and build](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md)
+- [LAMMPS native interface and all options](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md)
+- [MPI, multi-GPU and large systems](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md)
+- [Validation scope](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/validation.md)
 
 ## Dynamic LAMMPS deployment
 
@@ -322,8 +325,8 @@ in Python and LAMMPS. A complete single tile uses the original fast kernels.
 Compatible deeper ordinary backbones use GPU rolling when paged. Select
 `execution_profile="speed"` for full-graph execution or
 `multilayer_schedule="prefix", state_storage="host"` for the original prefix
-schedule. See the **[default inference guide](docs/manual/en/inference.md)**
-([中文](docs/manual/inference.md)) for Python, CLI and native pair-style controls.
+schedule. See the **[default inference guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md)**
+([中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)) for Python, CLI and native pair-style controls.
 
 The primary HPX MD route is `mff/torch/kk native_periodic`. It loads supported
 ordinary ICTC, MH-1 and OMat checkpoints directly, using Kokkos data preparation
@@ -342,8 +345,8 @@ pair_coeff * * model.pth O Mg
 ```
 
 Use the checkpoint's exact cutoff and the element order of the LAMMPS atom
-types. Launch with the supplied [rank wrapper](examples/lammps/run_rank.sh)
-after following the [complete example](examples/lammps/README.en.md). The native
+types. Launch with the supplied [rank wrapper](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/run_rank.sh)
+after following the [complete example](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md). The native
 route uses dynamic execution, FP32 learned features and FP64 energy
 accumulation, including E0 and supported ZBL terms. It provides forces,
 per-atom energy and global virial. Native multi-rank execution exchanges
@@ -352,7 +355,7 @@ CUDA Graphs, TF32 and BF16 compensation are not used by these examples.
 
 The `.pt2`/TorchScript core route remains available as a separate deployment
 mode; its build and export details are retained in the
-[package reference](lammps_user_mfftorch/README.md).
+[package reference](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/lammps_user_mfftorch/README.md).
 
 ## Layout compatibility and derivatives
 
@@ -449,7 +452,16 @@ Trainable banks and higher derivatives keep the differentiable route.
 capacity inference both use this optimization; `gate_cache_bytes` controls
 their gate-memory tradeoff independently. Configuration never freezes weights.
 
-From `0.2.17.dev16`, HPX radial-table preparation defaults to **0.05 Angstrom** for ordinary models, MH-1 and OMat-0 inference, including native `mff/torch/kk` deployment. Ordinary and MH-1 table-based training use the same default. Explicit `lower`, `min_bond_A`, `--min-bond-distance` and LAMMPS `radial_lower` values override it; use `0.5` to request the previous high-performance table domain. Shorter bonds retain direct radial evaluation. OMat-0 training uses its original radial network.
+HPX uses a default radial interpolation lower bound of **0.05 Å** for
+ordinary, MH-1 and OMat-0 models in training and inference, including native
+`mff/torch/kk` inference. Set `lower`, `min_bond_A`, `--min-bond-distance`
+or LAMMPS `radial_lower` to override it. Shorter bonds trigger direct
+radial evaluation.
+
+[OMat-0 training](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md)
+rebuilds differentiable quintic tables from the current parameters on each
+forward pass. Set `OMatTrainingConfig(tabulate_radial=False)` to evaluate
+the radial network directly.
 
 ## Frozen OMat inference
 
@@ -486,7 +498,7 @@ override the coefficient budget. `--no-hpx-bounded-workspace` (Python:
 `bounded_workspace=False`) restores the preceding schedule and its 512-MiB
 coefficient budget. These entry points require frozen weights and support
 first-derivative force inference. For live canonical OMat HPX training and FP64
-energy reductions, follow the [OMat-0 chapter](docs/manual/en/omat0.md).
+energy reductions, follow the [OMat-0 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md).
 
 ## Deployment
 

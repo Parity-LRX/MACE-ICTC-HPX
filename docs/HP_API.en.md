@@ -1,13 +1,13 @@
 # MACE-ICTC-HPX API and Usage
 
-English · [简体中文](HP_API.md)
-· **[OMat-0 chapter](manual/en/omat0.md)**
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/HP_API.md)
+· **[OMat-0 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md)**
 
-See the [user manual](manual/en/README.md), especially the [native LAMMPS interface](manual/en/lammps.md), [multi-GPU deployment](manual/en/multi_gpu.md), [MH-1 workflow](manual/en/mh1.md) and [runnable examples](../examples/lammps/README.en.md). HPX stands for **High Performance Extreme**.
+See the [user manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md), especially the [native LAMMPS interface](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md), [multi-GPU deployment](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md), [MH-1 workflow](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md) and [runnable examples](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md). HPX stands for **High Performance Extreme**.
 
 This is the detailed operator/whole-network reference. Public entry points live in `mace_ictc.hp`; callers do not need internal `_source`, `_plan` or raw CUDA launch functions. Internal performance comparisons and validation artifacts remain outside the distributed library/package.
 
-Start frozen checkpoint evaluation with [`prepare_inference`](manual/en/inference.md), the default full-tile/capacity entry point shared by ordinary, OMat-0 and MH-1 models. Training and the lower-level model-object APIs retain their existing semantics.
+Start frozen checkpoint evaluation with [`prepare_inference`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md), the default full-tile/capacity entry point shared by ordinary, OMat-0 and MH-1 models. Training and the lower-level model-object APIs retain their existing semantics.
 
 ## API overview
 
@@ -29,11 +29,11 @@ Start frozen checkpoint evaluation with [`prepare_inference`](manual/en/inferenc
 | `energy_and_forces(model, ...)` | Energy/forces on an existing graph | `energy[B]`, `forces[N,3]`, `atomic_energy[N]` |
 | `PeriodicGraph.from_directed(...)` / `prepare_periodic(model, ...)` | Periodic half-bond execution | Reciprocal neighbors, energy/forces/stress/parameter derivatives |
 | `load_omat(...)` / `prepare_omat_inference(...)` | Official OMat dynamic inference | Full element library, budgeted radial tables/original networks |
-| `prepare_mh1_inference(...)` | Native MH-1 frozen inference | Import from `interfaces.mh1_inference`; see the [MH-1 chapter](manual/en/mh1.md) |
+| `prepare_mh1_inference(...)` | Native MH-1 frozen inference | Import from `interfaces.mh1_inference`; see the [MH-1 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md) |
 | `FoundationTrainHP` | Canonical MH-1 force training | Import from `interfaces.foundation_training`; live-weight mixed derivatives |
 | `foundation_forward_fp64(...)` | FP64 energy wrapper for native MACE/OMat training | Import from `interfaces.foundation_energy`; frozen OMat inference remains inference-only |
 | `OMatTrainHP` / `prepare_omat_training(...)` | HPX force training of canonical OMat parameters | Projected radial compression by default, joint mixed adjoints, local canonical binding and FP64 energy; direct half bonds remain selectable |
-| `OMatTrainingConfig` / `OMatTrainingTopology` | OMat schedules and reusable topology | Current-forward gates, species GEMMs and validated host half bonds; see the [OMat-0 chapter](manual/en/omat0.md) |
+| `OMatTrainingConfig` / `OMatTrainingTopology` | OMat schedules and reusable topology | Current-forward gates, species GEMMs and validated host half bonds; see the [OMat-0 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md) |
 | `prepare_for_export(model, ...)` | Prepare FX/AOTI export | Registers/prepares exportable standalone Triton operators; does not write an export |
 
 Importing APIs does not compile CUDA. First use may generate plans and JIT kernels; separate cold start from steady throughput and place generated sources/caches in the compute task directory.
@@ -248,13 +248,13 @@ Both directions share radial/angular work. The first layer accumulates narrow ra
 
 Explicit `degree/intervals` enables interpolation. Radial fits use source Bessel constants and IEEE FP32 polynomial evaluation; geometry, first channel projection, readout and energy sums remain FP64. Degrees 3/5/7 are supported, default 5. Explicit cubic inference defaults to 768 intervals; quintic/septic to 128. Non-explicit frozen interpolation defaults to 72. The first layer merges frozen receiver-species channel projections with angular projection/layout conversion. Bonds below `lower` trigger direct half-bond evaluation; the explicit default lower bound is 0.05 Å.
 
-Native ordinary LAMMPS uses 768 cubic intervals. Configure `radial_lower` after `native_periodic` and bind an input `index` variable for `-var` overrides. The updated C++ interface defaults to `degree_workspace auto`, enabling output-degree workspace reuse for ordinary hidden L≥2, C≥128 and C divisible by64. Projection `legacy` or `triton` disables an auto workspace; explicit yes/no retain their previous behavior. The dedicated Python `KokkosPeriodicHP` default remains False, with explicit None requesting auto, so an old bridge's omitted false keyword preserves its default off and explicit no. The new CLI auto default requires the matching rebuilt C++ binary. Generic `prepare_periodic` still defaults to False. See the [dedicated LAMMPS chapter](manual/en/lammps.md#channel-projection-for-ordinary-models).
+Native ordinary LAMMPS uses 768 cubic intervals. Configure `radial_lower` after `native_periodic` and bind an input `index` variable for `-var` overrides. The updated C++ interface defaults to `degree_workspace auto`, enabling output-degree workspace reuse for ordinary hidden L≥2, C≥128 and C divisible by64. Projection `legacy` or `triton` disables an auto workspace; explicit yes/no retain their previous behavior. The dedicated Python `KokkosPeriodicHP` default remains False, with explicit None requesting auto, so an old bridge's omitted false keyword preserves its default off and explicit no. The new CLI auto default requires the matching rebuilt C++ binary. Generic `prepare_periodic` still defaults to False. See the [dedicated LAMMPS chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md#channel-projection-for-ordinary-models).
 
 Multi-rank ordinary `receiver_workspace auto/compact` keeps first messages, node states and projected paths on owned rows while exchanged features/adjoints retain ghost rows. `full` restores full-node workspaces; folded single-rank and foundation adapters keep their own schedules.
 
 GPU layer exchange defaults to `mpi_forward_pack yes`, preserving two FP32 bit patterns per 64-bit carrier without arithmetic. Odd widths pad the last unused slot. `mpi_forward_pack no` restores widened forward packets; this control supports `gpu` and `kokkos` staging.
 
-Reverse exchange defaults to `mpi_reverse_pack auto`, requesting packing; `yes` also requests it, while `no` selects the original flat-double protocol. When the CLI option is omitted, `MFF_NATIVE_REVERSE_PACK=0|1` overrides the default request. Any explicit CLI value, including `auto`, takes precedence over the environment. Packing requires native `layer` + `gpu` staging and all-rank eligibility. `host`, `kokkos`, and older CommKokkos builds with no recognized dispatcher select a uniform flat fallback. Pristine FP32 source rows without FP64 partials use bit-pair carriers; FP64 partial rows remain complete doubles with the same addition order and final cast points. Packing introduces no compensated summation or model-tensor dtype change. Reinstall matching `USER-MFFTORCH` sources and rebuild the native LAMMPS binary for the new option/default. See [LAMMPS options](manual/en/lammps.md#reverse-feature-packing-and-mpi-scratch-lifetimes) and [MPI details](manual/en/multi_gpu.md#6-forward-packing-and-reverse-precision).
+Reverse exchange defaults to `mpi_reverse_pack auto`, requesting packing; `yes` also requests it, while `no` selects the original flat-double protocol. When the CLI option is omitted, `MFF_NATIVE_REVERSE_PACK=0|1` overrides the default request. Any explicit CLI value, including `auto`, takes precedence over the environment. Packing requires native `layer` + `gpu` staging and all-rank eligibility. `host`, `kokkos`, and older CommKokkos builds with no recognized dispatcher select a uniform flat fallback. Pristine FP32 source rows without FP64 partials use bit-pair carriers; FP64 partial rows remain complete doubles with the same addition order and final cast points. Packing introduces no compensated summation or model-tensor dtype change. Reinstall matching `USER-MFFTORCH` sources and rebuild the native LAMMPS binary for the new option/default. See [LAMMPS options](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md#reverse-feature-packing-and-mpi-scratch-lifetimes) and [MPI details](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md#6-forward-packing-and-reverse-precision).
 
 Ordinary-model `FrozenInference` releases dead dynamic-MPI adjoint scratch after its final reads are queued, allowing reverse exchange to reuse allocator-cache blocks. Set `ICTC_HP_RELEASE_ADJOINT_SCRATCH=0` to restore the preceding tensor lifetimes. Single-GPU calls without feature exchange and recorded execution retain their existing behavior. The change preserves stream synchronization, arithmetic precision and FP64 energy accumulation.
 
@@ -368,7 +368,7 @@ mff-export-aoti --checkpoint trained_model.pth --elements H,C,O \
   --avg-num-neighbors TRAINING_VALUE --embed-e0 --out /task/model.pt2
 ```
 
-The CLI retains checkpoint weights, architecture and precision. `fused_pack` compiles fused copies into the new artifact; Python changes do not update old exports. Export preserves owned-energy inputs, dynamic N/E and message depth; `.meta` records requested layout. See [the package reference](../lammps_user_mfftorch/README.md).
+The CLI retains checkpoint weights, architecture and precision. `fused_pack` compiles fused copies into the new artifact; Python changes do not update old exports. Export preserves owned-energy inputs, dynamic N/E and message depth; `.meta` records requested layout. See [the package reference](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/lammps_user_mfftorch/README.md).
 
 High-L preparation uses bounded implementations: L4/5 cor3 SC shares quadratic CG prefixes with sparse final couplings/analytic first adjoints; cor2 tails/non-scalar targets also use sparse export paths. High-L TP partitions input degrees and at most two paths, with 32-channel tiles at C≥32, retaining graph aggregation and geometry derivatives.
 

@@ -1,6 +1,6 @@
 # Python, Training and Model Preparation
 
-English · [简体中文](../python.md) · [Manual](README.md) · [API reference](../../HP_API.en.md) · [LAMMPS](lammps.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/python.md) · [Manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) · [API reference](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/HP_API.en.md) · [LAMMPS](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md)
 
 ## 1. Names and entry points
 
@@ -19,9 +19,9 @@ Importing the namespace does not compile CUDA. First preparation/execution can g
 
 Installation supplies seven console entry points: `mff-train`, `mff-preprocess`, `mff-convert-mace`, `mff-export-aoti`, `mff-export-core`, `mff-infer` and `mff-omat-infer`. Their `--help` reports the installed version's options.
 
-Start frozen checkpoint inference with **[`prepare_inference` / `mff-infer`](inference.md)** for ordinary, OMat-0 and MH-1 models. One complete tile uses the original fast route; paged deeper ordinary models select GPU rolling or prefix from their structure. The CLI retains speed and original-prefix overrides. The model-object `prepare_periodic` interface below keeps its existing training/inference semantics.
+Start frozen checkpoint inference with **[`prepare_inference` / `mff-infer`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md)** for ordinary, OMat-0 and MH-1 models. One complete tile uses the original fast route; paged deeper ordinary models select GPU rolling or prefix from their structure. The CLI retains speed and original-prefix overrides. The model-object `prepare_periodic` interface below keeps its existing training/inference semantics.
 
-For **MH-1**, use the [dedicated inference/fine-tuning chapter](mh1.md).
+For **MH-1**, use the [dedicated inference/fine-tuning chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md).
 
 ## 2. Standalone operators
 
@@ -37,7 +37,7 @@ For **MH-1**, use the [dedicated inference/fine-tuning chapter](mh1.md).
 
 Use `op.paths`, `op.gate_width` and `op.output_width` for path order and widths. Do not infer path counts from C alone.
 
-`ir_mul` and `mul_ir` are memory layouts, not angular bases. Layout conversions belong to the relevant call's cost. See [the API reference](../../HP_API.en.md) for shapes, fixed base coefficients and ordinary/mixed autograd.
+`ir_mul` and `mul_ir` are memory layouts, not angular bases. Layout conversions belong to the relevant call's cost. See [the API reference](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/HP_API.en.md) for shapes, fixed base coefficients and ordinary/mixed autograd.
 
 ```bash
 python examples/operators.py --lmax 3 --edges 257
@@ -256,9 +256,9 @@ mff-train --data-dir /data/hpx-processed --resume-checkpoint /models/model.recov
 
 ## 10. MH-1 post-training APIs
 
-See the **[dedicated MH-1 chapter](mh1.md)** for a complete workflow, full-element graph construction, frozen inference, saving, recovery and LAMMPS packaging.
+See the **[dedicated MH-1 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md)** for a complete workflow, full-element graph construction, frozen inference, saving, recovery and LAMMPS packaging.
 
-Native MH-1 `.model` files are not ordinary ICTC dictionary checkpoints. Post-training uses [`FoundationTrainHP`](../../../mace_ictc/interfaces/foundation_training.py):
+Native MH-1 `.model` files are not ordinary ICTC dictionary checkpoints. Post-training uses [`FoundationTrainHP`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/mace_ictc/interfaces/foundation_training.py):
 
 ```python
 import torch
@@ -287,7 +287,7 @@ Inputs include positions, one-hot attributes, directed edges, Cartesian/integer 
 
 Use `prepared.with_graph(new_mace_batch)` for changed graphs. Optimize canonical native parameters and retain architecture/head/element metadata with state dicts. A state dict alone is not a complete deployable MACE model.
 
-See the **[OMat-0 chapter](omat0.md)** for `OMatTrainHP`: canonical parameters trained through HPX half-bond messages/mixed adjoints, followed by complete-model recovery and frozen deployment. The ordinary training CLI does not automatically recognize this density architecture.
+See the **[OMat-0 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md)** for `OMatTrainHP`: canonical parameters trained through HPX half-bond messages/mixed adjoints, followed by complete-model recovery and frozen deployment. The ordinary training CLI does not automatically recognize this density architecture.
 
 ## 11. Convert ordinary MACE to ICTC
 
@@ -305,7 +305,7 @@ Compare energies/forces at identical configurations and baselines before trainin
 
 ## 12. OMat Python inference
 
-See the **[dedicated OMat-0 chapter](omat0.md)** for the complete training/inference/deployment workflow.
+See the **[dedicated OMat-0 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md)** for the complete training/inference/deployment workflow.
 
 ```python
 from mace_ictc.hp import prepare_omat_inference

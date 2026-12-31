@@ -1,8 +1,8 @@
 # LAMMPS 专用接口：动态半键显式求力
 
-[English](en/lammps.md) · 简体中文 · **[MH-1 专章](mh1.md)**
+[English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md) · 简体中文 · **[MH-1 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md)**
 
-[返回说明书](README.md) · [构建](installation.md) · [MPI / 大体系](multi_gpu.md)
+[返回说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md) · [构建](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md) · [MPI / 大体系](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md)
 
 ## 1. 本章使用哪条路径
 
@@ -13,7 +13,7 @@ pair_coeff * * CHECKPOINT ELEMENT_1 ELEMENT_2 ...
 
 这是 HPX 原生周期推理接口。LAMMPS/Kokkos 提供 GPU 原子数据、邻居表、分域和积分，嵌入式 Python 创建 HPX 模型计划，CUDA 内核完成半键消息与显式力伴随。
 
-默认 `execution_profile auto` 按模型、拓扑和显存预算选择单块或分页。多层普通模型需要分页时，按结构选择 GPU rolling 或 prefix。`execution_profile speed` 强制每个 rank 使用完整本地图。`execution_profile capacity capacity_multilayer_schedule prefix capacity_state_storage host` 选择原多层 prefix 调度。显式 pair-style 选项需要重新构建当前 C++ 接口。详见[默认推理调度](inference.md)。
+默认 `execution_profile auto` 按模型、拓扑和显存预算选择单块或分页。多层普通模型需要分页时，按结构选择 GPU rolling 或 prefix。`execution_profile speed` 强制每个 rank 使用完整本地图。`execution_profile capacity capacity_multilayer_schedule prefix capacity_state_storage host` 选择原多层 prefix 调度。显式 pair-style 选项需要重新构建当前 C++ 接口。详见[默认推理调度](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)。
 
 它直接加载支持的普通 ICTC checkpoint、MH-1 或 OMat 模型。该模式不需要 `.pt2` 导出，不把坐标或邻居图固定成 CUDA Graph。模型参数固定，坐标、晶胞、元素与邻居状态按实际运行更新。
 
@@ -29,15 +29,15 @@ flowchart TD
 
 建图、模型常量与当前数值工作区分开维护。邻居重建更新图相关计划；冻结权重不必在每一步重复转换。
 
-原生双层容量调度使用主机拓扑时，分块导出半键，并在主机保存完整拓扑，支持单 rank 和原生多 rank 层间交换。流式构图使用有界 GPU 端点暂存与本地行标签，双层原生 MPI 分页还可使用[临时CPU邻接索引](multi_gpu.md#临时cpu邻接索引)，避免在 Kokkos 邻居表之外再分配整图 GPU 半键数组。重建时，接口先同步计算，再释放旧图、分页及图相关工作区，之后才分配替代拓扑。冻结权重和可复用径向系数继续保留。该路径覆盖普通模型、OMat-0 和 MH-1，需要匹配的新 Python 包与重新编译的 C++ 接口。
+原生双层容量调度使用主机拓扑时，分块导出半键，并在主机保存完整拓扑，支持单 rank 和原生多 rank 层间交换。流式构图使用有界 GPU 端点暂存与本地行标签，双层原生 MPI 分页还可使用[临时CPU邻接索引](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md#临时cpu邻接索引)，避免在 Kokkos 邻居表之外再分配整图 GPU 半键数组。重建时，接口先同步计算，再释放旧图、分页及图相关工作区，之后才分配替代拓扑。冻结权重和可复用径向系数继续保留。该路径覆盖普通模型、OMat-0 和 MH-1，需要匹配的新 Python 包与重新编译的 C++ 接口。
 
 启动前设置 `HPX_LAMMPS_TOPOLOGY=device` 可切回原生整图 GPU 半键导出，默认值为 `auto`。策略在模型加载时固定，修改后须重启进程。speed、多于两层的调度和独立 PyTorch 入口沿用各自的构图方式。分页仍需为主机拓扑、邻居重建和 LAMMPS/Kokkos 原子与邻居数组预留内存，GPU 缓冲有界不代表整个模拟的存储固定。
 
 原生单 rank 双层 OMat-0 和 MH-1 在使用主机半键、CUDA 拓扑构建和默认径向设置时，每次邻居表重建都根据剩余显存选择整图或分页。估算使用转换后模型的张量尺寸和当前半键数。OMat-0 按单个角阶中最宽的路径投影估算显存，MH-1 分别计算隐藏特征和卷积消息的宽度。检查点文件名和输出头名称不参与决策。可用空间包含 PyTorch 可复用缓存，并扣除工作区余量和原生排序、邻居表增长所需空间。分页还要预留合并输出的空间，并逐页检查实际中心原子、一跳接收原子、完整两跳邻域及半键数。过大的区域继续二分，物理截断半径和邻域保持不变。
 
-估算无法保证任意输入都能分配成功。整图计算同步完成后，驱动剩余空间不足且有足够可回收缓存时，才释放闲置的 PyTorch 缓存。显式设置 `capacity_tile_atoms` 或 `capacity_max_tile_atoms` 中任意一项会保留固定上限和原缓存策略。自定义径向策略沿用原有分页估算。设置 `MFF_DEBUG_BUNDLE=1` 可以查看 `native_capacity_budget` 的整图估算、实际页数、执行路径和分配器交接记录。支持范围仍以 [OMat-0](omat0.md) 和 [MH-1](mh1.md) 的模型加载条件为准。
+估算无法保证任意输入都能分配成功。整图计算同步完成后，驱动剩余空间不足且有足够可回收缓存时，才释放闲置的 PyTorch 缓存。显式设置 `capacity_tile_atoms` 或 `capacity_max_tile_atoms` 中任意一项会保留固定上限和原缓存策略。自定义径向策略沿用原有分页估算。设置 `MFF_DEBUG_BUNDLE=1` 可以查看 `native_capacity_budget` 的整图估算、实际页数、执行路径和分配器交接记录。支持范围仍以 [OMat-0](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md) 和 [MH-1](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md) 的模型加载条件为准。
 
-双层多 rank 路径还会协商统一的 device／host 特征检查点及页上限。host 检查点只保存实际通信的边界行，内部状态在 GPU 页内重算，逆向通信维持原 FP64 部分和与加法顺序。整次调用结束时，仅在 CUDA 空闲量不足以容纳后续原生暂存、且存在可回收 PyTorch 缓存时执行分配器交接。显式页上限固定页面尺寸，`capacity_state_storage host/device` 可覆盖检查点选择。详见 [MPI 边界分页](multi_gpu.md#双层模型的边界分页)。
+双层多 rank 路径还会协商统一的 device／host 特征检查点及页上限。host 检查点只保存实际通信的边界行，内部状态在 GPU 页内重算，逆向通信维持原 FP64 部分和与加法顺序。整次调用结束时，仅在 CUDA 空闲量不足以容纳后续原生暂存、且存在可回收 PyTorch 缓存时执行分配器交接。显式页上限固定页面尺寸，`capacity_state_storage host/device` 可覆盖检查点选择。详见 [MPI 边界分页](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md#双层模型的边界分页)。
 
 单 rank 普通双层模型（Le=3，Lh=1 或 3，C≥64）使用原生主机半键、CUDA 构图和受支持的冻结映射时，从 4096 个原子起按可用显存选择单块或分页。每次重建先估算整图各阶段峰值，预留输出、排序和邻居增长空间。分页后逐页校验实际两跳节点、首层接收节点和半键数。整套静态拓扑与最大工作区能同时驻留时，在邻居更新前复用各页的索引和 CSR。坐标、晶胞和几何量逐步更新。其余多页情况按页传输拓扑。
 
@@ -55,11 +55,11 @@ flowchart TD
 
 `auto` 和 `speed` 均可在合格的完整本地图上使用冻结消息内核。整图计算时，`auto` 仅用完整模型预算之外的剩余显存分配首层矩工作区。分页时，单卡双层接收前缀以及单卡或 MPI 的多层检查点页可在满足条件时借用现有临时存储额度计算首层矩。额度不足时沿用原首层消息。双层 MPI 保留原首层消息和缓存。后续层在合格的单卡或 MPI 页上可使用紧凑接收内核，输入伴随仍覆盖全部 halo 行。节点归属、通信次数和交换次序不变。
 
-各内核独立检查 GPU 架构和模型条件。SM80 的默认内核选择以及其他设备可用的角基融合和读出见[冻结推理说明](inference.md)。在所有 rank 启动前设置 `HPX_AUTO_MESSAGES=0`，可恢复此前的 `auto` 消息调度并关闭额外的整图检查。原生拓扑预算和 `HPX_NATIVE_SINGLE_DIRECT` 仍独立生效。
+各内核独立检查 GPU 架构和模型条件。SM80 的默认内核选择以及其他设备可用的角基融合和读出见[冻结推理说明](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)。在所有 rank 启动前设置 `HPX_AUTO_MESSAGES=0`，可恢复此前的 `auto` 消息调度并关闭额外的整图检查。原生拓扑预算和 `HPX_NATIVE_SINGLE_DIRECT` 仍独立生效。
 
 原生模型准备阶段在每个 rank 初始化 FP64 晶胞行列式所需的线性代数资源，随后才协商分页预算。
 
-`mff/torch` / `mff/torch/kk` 不带 `native_periodic` 时是另一条导出 core 路线。原有 [BUILD_AND_RUN](../../lammps_user_mfftorch/docs/BUILD_AND_RUN.md) 保留 `.pt2` / TorchScript 等兼容工作流。
+`mff/torch` / `mff/torch/kk` 不带 `native_periodic` 时是另一条导出 core 路线。原有 [BUILD_AND_RUN](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/lammps_user_mfftorch/docs/BUILD_AND_RUN.md) 保留 `.pt2` / TorchScript 等兼容工作流。
 
 ## 2. 模型和构建要求
 
@@ -92,7 +92,7 @@ pair_coeff * * /models/ordinary-ictc.pth O Mg
 
 模型 cutoff、层数、通道和角阶从 checkpoint 读取。更深网络不需要为每层写不同的 pair style。
 
-普通原生 MACE `ScaleShiftMACE` 模型先用 `mff-convert-mace` 转换；不要只更改扩展名。转换见 [Python 与模型准备](python.md)。
+普通原生 MACE `ScaleShiftMACE` 模型先用 `mff-convert-mace` 转换；不要只更改扩展名。转换见 [Python 与模型准备](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/python.md)。
 
 ### MH-1
 
@@ -111,7 +111,7 @@ python -c 'from mace_ictc.interfaces.foundation_hp import load_foundation_checkp
 
 ### OMat
 
-模型检查、原生微调、权重打包及 Python 推理见 **[OMat-0 专章](omat0.md)**。
+模型检查、原生微调、权重打包及 Python 推理见 **[OMat-0 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md)**。
 
 ```lammps
 pair_style mff/torch/kk 6.0 cuda native_periodic model_kind omat radial_mode auto
@@ -176,7 +176,7 @@ pair_coeff * * /models/mh1.model Li P S
 
 只有原生 `mpi_mode layer`、`mpi_staging gpu`、兼容的 CommBrick 通信器、有效索引计划与逐包计数均满足条件，且所有 rank 达成一致时，才启用打包。`host`、`kokkos` 或无法识别 Pair dispatcher 的 CommKokkos 构建统一回退 flat；单 rank 折叠和 `halo` 不执行这项逐层打包。
 
-尚无 FP64 部分和的原始 FP32 源行把两个原始位模式装入一个64位载体；已有 FP64 部分和的行按原 double 值传输。接收端保持既有加法顺序、FP64 部分和与最终转换位置，不改变模型张量 dtype、FP64 能量或引入补偿算法。格式与资格细节见[MPI 章节](multi_gpu.md#6-前向打包与反向精度)。
+尚无 FP64 部分和的原始 FP32 源行把两个原始位模式装入一个64位载体；已有 FP64 部分和的行按原 double 值传输。接收端保持既有加法顺序、FP64 部分和与最终转换位置，不改变模型张量 dtype、FP64 能量或引入补偿算法。格式与资格细节见[MPI 章节](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md#6-前向打包与反向精度)。
 
 普通模型 `FrozenInference` 的动态 MPI 显式伴随默认在最后一次读取入队后释放死临时张量。设置 `ICTC_HP_RELEASE_ADJOINT_SCRATCH=0` 可恢复此前的张量寿命；无 feature exchange 的单卡调用与 recorded 执行路径保持原行为。该控制只调整寿命，保留当前流同步和原计算精度。
 
@@ -252,11 +252,11 @@ lmp ... -var radial_lower 0.6 -in in.lmp
 
 仓库提供：
 
-- [生成演示模型与 MgO data](../../examples/lammps/prepare_demo.py)。
-- [完整原生输入](../../examples/lammps/in.native)。
-- [重启输入](../../examples/lammps/in.restart_native)。
-- [每 rank 绑定一张 GPU 的启动器](../../examples/lammps/run_rank.sh)。
-- [逐条运行命令](../../examples/lammps/README.md)。
+- [生成演示模型与 MgO data](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/prepare_demo.py)。
+- [完整原生输入](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/in.native)。
+- [重启输入](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/in.restart_native)。
+- [每 rank 绑定一张 GPU 的启动器](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/run_rank.sh)。
+- [逐条运行命令](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.md)。
 
 可以复用输入模板加载自己的模型：
 
@@ -380,7 +380,7 @@ write_dump all custom graphB.dump id type x y z fx fy fz modify sort id format f
 
 与参考比较时读取移动后的同一构型；模型权重和 cutoff 保持相同。
 
-Python 用户自行创建 `PeriodicGraph` 时则承担对应责任：位置/晶胞可以随有效候选图变化；边、元素或 batch 变化后要重建图。详见 [Python 章节](python.md)。
+Python 用户自行创建 `PeriodicGraph` 时则承担对应责任：位置/晶胞可以随有效候选图变化；边、元素或 batch 变化后要重建图。详见 [Python 章节](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/python.md)。
 
 ## 13. 二进制重启
 
@@ -430,4 +430,4 @@ run 100000
 
 升级 HPX Python 时同步所有计算节点；更新 C++ 时重新安装 package 并重编译。已有进程持有旧 Python 模块和已加载计划，应从明确的软件版本启动新运行。
 
-多 GPU 和 Slurm 的命令见[专章](multi_gpu.md)。发生错误时保留完整启动命令、`lmp -h`、模型元数据、GPU 绑定和原始日志，再按[错误信息索引](troubleshooting.md)定位。
+多 GPU 和 Slurm 的命令见[专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md)。发生错误时保留完整启动命令、`lmp -h`、模型元数据、GPU 绑定和原始日志，再按[错误信息索引](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/troubleshooting.md)定位。

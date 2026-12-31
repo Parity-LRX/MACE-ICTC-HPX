@@ -1,6 +1,6 @@
 # Dedicated LAMMPS Interface: Dynamic Half-Bond Forces
 
-English · [简体中文](../lammps.md) · [Manual](README.md) · [Build](installation.md) · [MPI / large systems](multi_gpu.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md) · [Manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) · [Build](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md) · [MPI / large systems](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md)
 
 ## 1. Execution route
 
@@ -11,7 +11,7 @@ pair_coeff * * CHECKPOINT ELEMENT_1 ELEMENT_2 ...
 
 This is the native periodic HPX interface. LAMMPS/Kokkos supplies device atom data, neighbors, decomposition and integration. Embedded Python prepares the HPX model; CUDA kernels evaluate half-bond messages and explicit force adjoints.
 
-The default `execution_profile auto` selects a complete block or pages based on the model, topology and memory budget. Deeper ordinary models that need pages use GPU rolling or prefix according to the architecture. `execution_profile speed` forces the full local graph on each rank. `execution_profile capacity capacity_multilayer_schedule prefix capacity_state_storage host` selects the original multilayer prefix schedule. Explicit pair-style options require rebuilding the current C++ interface. See the [default inference guide](inference.md).
+The default `execution_profile auto` selects a complete block or pages based on the model, topology and memory budget. Deeper ordinary models that need pages use GPU rolling or prefix according to the architecture. `execution_profile speed` forces the full local graph on each rank. `execution_profile capacity capacity_multilayer_schedule prefix capacity_state_storage host` selects the original multilayer prefix schedule. Explicit pair-style options require rebuilding the current C++ interface. See the [default inference guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md).
 
 It directly loads supported ordinary ICTC, MH-1 and OMat checkpoints without a `.pt2` export. Weights are frozen while coordinates, cells, species and neighbors follow the current simulation state. Execution uses ordinary CUDA launches.
 
@@ -27,15 +27,15 @@ flowchart TD
 
 Graph state, model constants and current workspaces are managed separately. Neighbor rebuilds refresh graph-dependent plans while frozen weights retain their reusable conversion.
 
-When using host topology, native two-layer capacity schedules export half-bonds in chunks and retain the complete topology on the host for both single-rank and native multi-rank layer exchange. The streamed builder uses bounded GPU endpoint staging and local row labels. Native two-layer MPI paging can also use a [temporary CPU incidence index](multi_gpu.md#temporary-cpu-incidence-index), avoiding another complete GPU half-bond array beside the Kokkos neighbor list. Before a rebuild allocates the replacement topology, the interface synchronizes its producers and releases the previous graph, pages and graph-dependent workspaces while retaining frozen weights and reusable radial coefficients. This route covers ordinary, OMat-0 and MH-1 models and requires matching Python and rebuilt C++ interfaces.
+When using host topology, native two-layer capacity schedules export half-bonds in chunks and retain the complete topology on the host for both single-rank and native multi-rank layer exchange. The streamed builder uses bounded GPU endpoint staging and local row labels. Native two-layer MPI paging can also use a [temporary CPU incidence index](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md#temporary-cpu-incidence-index), avoiding another complete GPU half-bond array beside the Kokkos neighbor list. Before a rebuild allocates the replacement topology, the interface synchronizes its producers and releases the previous graph, pages and graph-dependent workspaces while retaining frozen weights and reusable radial coefficients. This route covers ordinary, OMat-0 and MH-1 models and requires matching Python and rebuilt C++ interfaces.
 
 Set `HPX_LAMMPS_TOPOLOGY=device` before launch to restore native complete GPU half-bond export. The default is `auto`. The policy is fixed when the model loads, so changing it requires a fresh process. Speed, deeper schedules and standalone PyTorch retain their respective topology routes. Host topology, neighbor rebuilds and LAMMPS/Kokkos atom and neighbor arrays still require memory. Bounded GPU staging does not make total simulation storage constant.
 
 Native single-rank two-layer OMat-0 and MH-1 with host half-bonds, the CUDA topology builder and default radial settings choose a complete graph or pages on each neighbor rebuild. The estimate uses converted tensor dimensions and current half-bond counts. OMat-0 charges the widest single angular degree of its path projection. MH-1 accounts for hidden and convolution widths separately. Checkpoint names and head names do not enter the decision. The budget includes reusable PyTorch cache and reserves headroom for workspace, native sorting and neighbor growth. Paged execution also reserves assembled outputs and checks the actual owner, first-layer receiver, two-hop node and half-bond counts on every page. Oversized regions are bisected without changing the physical cutoff or receptive field.
 
-An estimate cannot guarantee allocation success. After a synchronized whole-graph call the allocator releases inactive PyTorch cache only when driver space is low and sufficient cache can be reclaimed. Setting either `capacity_tile_atoms` or `capacity_max_tile_atoms` explicitly preserves fixed bounds and the original cache policy. Custom radial schedules keep the previous page policy. Set `MFF_DEBUG_BUNDLE=1` to inspect `native_capacity_budget`, including the full-graph estimate, actual page count and route, and to see allocator handoffs. The loader requirements for [OMat-0](omat0.md) and [MH-1](mh1.md) still apply.
+An estimate cannot guarantee allocation success. After a synchronized whole-graph call the allocator releases inactive PyTorch cache only when driver space is low and sufficient cache can be reclaimed. Setting either `capacity_tile_atoms` or `capacity_max_tile_atoms` explicitly preserves fixed bounds and the original cache policy. Custom radial schedules keep the previous page policy. Set `MFF_DEBUG_BUNDLE=1` to inspect `native_capacity_budget`, including the full-graph estimate, actual page count and route, and to see allocator handoffs. The loader requirements for [OMat-0](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md) and [MH-1](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md) still apply.
 
-Two-layer multi-rank calls also negotiate common device/host feature checkpoints and page bounds. Host checkpoints retain actual communication boundary rows while GPU pages recompute interior states. Reverse communication preserves the original FP64 partials and addition order. At the full-call boundary, allocator handoff occurs only when CUDA free memory cannot cover later native scratch and reusable PyTorch cache exists. Explicit page bounds fix page sizes, and `capacity_state_storage host/device` overrides checkpoint placement. See [MPI boundary paging](multi_gpu.md#boundary-paging-for-two-layer-models).
+Two-layer multi-rank calls also negotiate common device/host feature checkpoints and page bounds. Host checkpoints retain actual communication boundary rows while GPU pages recompute interior states. Reverse communication preserves the original FP64 partials and addition order. At the full-call boundary, allocator handoff occurs only when CUDA free memory cannot cover later native scratch and reusable PyTorch cache exists. Explicit page bounds fix page sizes, and `capacity_state_storage host/device` overrides checkpoint placement. See [MPI boundary paging](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md#boundary-paging-for-two-layer-models).
 
 An ordinary single-rank two-layer model (Le=3, Lh=1 or 3, C≥64) with native host half-bonds, the CUDA topology builder and supported frozen maps selects a full block or pages from available memory starting at 4096 atoms. Each rebuild estimates the full-graph phase peaks and reserves space for outputs, sorting and neighbor growth. Each page is checked against its actual two-hop node, first-layer receiver and half-bond counts. When all static topologies fit alongside the largest workspace, page indices and CSR data persist until the next neighbor update. Positions, cells and geometry remain live every step. Other paged calls stream the topology.
 
@@ -53,11 +53,11 @@ The native budgets above take precedence. If they have made no decision, ordinar
 
 Both `auto` and `speed` can use frozen message kernels on eligible complete local graphs. On complete graphs, `auto` allocates first-moment workspace only from memory left after the full-model budget. On pages, eligible two-layer receiver prefixes on one device and multilayer checkpoints on one device or under MPI can compute first moments within their existing temporary storage allowance. If the space is insufficient, the original first message runs. Two-layer MPI retains its original first message and cache. Later layers can use compact receiver kernels on eligible single-device or MPI pages. Input adjoints still cover all halo rows. Ownership, communication counts and exchange order stay unchanged.
 
-Each kernel checks the GPU architecture and model independently. See the [frozen inference guide](inference.md) for SM80 defaults and the basis fusion and readout available on other GPUs. Set `HPX_AUTO_MESSAGES=0` on every rank before launch to restore the preceding `auto` message schedule and disable the additional full-graph check. Native topology budgets and `HPX_NATIVE_SINGLE_DIRECT` remain independent.
+Each kernel checks the GPU architecture and model independently. See the [frozen inference guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md) for SM80 defaults and the basis fusion and readout available on other GPUs. Set `HPX_AUTO_MESSAGES=0` on every rank before launch to restore the preceding `auto` message schedule and disable the additional full-graph check. Native topology budgets and `HPX_NATIVE_SINGLE_DIRECT` remain independent.
 
 Native model preparation initializes the FP64 cell-determinant resources on each rank before page-budget negotiation.
 
-`mff/torch` or `mff/torch/kk` without `native_periodic` uses the separate exported-core route. See the [package reference](../../../lammps_user_mfftorch/README.md#generated-operators-for-exported-cores) for `.pt2`/TorchScript workflows.
+`mff/torch` or `mff/torch/kk` without `native_periodic` uses the separate exported-core route. See the [package reference](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/lammps_user_mfftorch/README.md#generated-operators-for-exported-cores) for `.pt2`/TorchScript workflows.
 
 ## 2. Model and build requirements
 
@@ -88,7 +88,7 @@ pair_style mff/torch/kk 6.0 cuda native_periodic model_kind ordinary
 pair_coeff * * /models/ordinary-ictc.pth O Mg
 ```
 
-Cutoff, depth, channels and angular degrees come from the checkpoint. Deeper networks use the same pair style. Convert ordinary native MACE `ScaleShiftMACE` using `mff-convert-mace`; renaming an extension does not convert the model. See [model preparation](python.md).
+Cutoff, depth, channels and angular degrees come from the checkpoint. Deeper networks use the same pair style. Convert ordinary native MACE `ScaleShiftMACE` using `mff-convert-mace`; renaming an extension does not convert the model. See [model preparation](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/python.md).
 
 ### MH-1
 
@@ -103,11 +103,11 @@ pair_coeff * * /models/mh1.model Li P S
 python -c 'from mace_ictc.interfaces.foundation_hp import load_foundation_checkpoint; m=load_foundation_checkpoint("/models/mh1.model"); print(m.heads); print(m.atomic_numbers.tolist()); print(float(m.r_max))'
 ```
 
-`radial_bank auto|full|compact` controls MH-1 frozen radial storage. `auto` uses the adapter's schedule and retains the checkpoint's full element library. The [MH-1 chapter](mh1.md) covers Python inference, fine-tuning, recovery and model packaging.
+`radial_bank auto|full|compact` controls MH-1 frozen radial storage. `auto` uses the adapter's schedule and retains the checkpoint's full element library. The [MH-1 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md) covers Python inference, fine-tuning, recovery and model packaging.
 
 ### OMat
 
-See the **[OMat-0 chapter](omat0.md)** for inspection, native fine-tuning, model packaging and Python inference.
+See the **[OMat-0 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md)** for inspection, native fine-tuning, model packaging and Python inference.
 
 ```lammps
 pair_style mff/torch/kk 6.0 cuda native_periodic model_kind omat radial_mode auto
@@ -172,7 +172,7 @@ Place these key/value pairs **after** `native_periodic`. Their order is intercha
 
 Packing requires native `mpi_mode layer`, `mpi_staging gpu`, a compatible CommBrick communicator, a valid index plan, valid per-packet counts and agreement on every rank. `host`, `kokkos`, or CommKokkos builds without a recognized Pair dispatcher use a uniform flat fallback. Single-rank folding and `halo` do not perform this layer-packing exchange.
 
-Pristine FP32 source rows without FP64 partials place two original bit patterns in each 64-bit carrier. Rows holding FP64 partials transmit their original double values. The receiver retains the established addition order, FP64 partials and final cast points. Model-tensor dtypes and FP64 energy remain unchanged, with no compensated arithmetic. See [MPI details](multi_gpu.md#6-forward-packing-and-reverse-precision) for the format and eligibility rules.
+Pristine FP32 source rows without FP64 partials place two original bit patterns in each 64-bit carrier. Rows holding FP64 partials transmit their original double values. The receiver retains the established addition order, FP64 partials and final cast points. Model-tensor dtypes and FP64 energy remain unchanged, with no compensated arithmetic. See [MPI details](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md#6-forward-packing-and-reverse-precision) for the format and eligibility rules.
 
 Ordinary-model `FrozenInference` releases dead dynamic-MPI adjoint scratch after its final reads are queued. Set `ICTC_HP_RELEASE_ADJOINT_SCRATCH=0` to restore the previous tensor lifetimes. Single-GPU calls without feature exchange and recorded execution retain their existing behavior. This lifetime control preserves stream synchronization and arithmetic precision.
 
@@ -244,11 +244,11 @@ lmp ... -var radial_lower 0.6 -in in.lmp
 
 The repository provides:
 
-- [Demo weights and MgO data generation](../../../examples/lammps/prepare_demo.py).
-- [Native input](../../../examples/lammps/in.native).
-- [Restart input](../../../examples/lammps/in.restart_native).
-- [One-GPU-per-rank launcher](../../../examples/lammps/run_rank.sh).
-- [Complete commands](../../../examples/lammps/README.en.md).
+- [Demo weights and MgO data generation](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/prepare_demo.py).
+- [Native input](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/in.native).
+- [Restart input](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/in.restart_native).
+- [One-GPU-per-rank launcher](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/run_rank.sh).
+- [Complete commands](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md).
 
 Reuse the template with your own model:
 
@@ -366,7 +366,7 @@ run 0
 write_dump all custom graphB.dump id type x y z fx fy fz modify sort id format float %.17g
 ```
 
-Compare references at this moved configuration using the same weights/cutoff. Python callers constructing `PeriodicGraph` manage graph refresh themselves; see [Python](python.md).
+Compare references at this moved configuration using the same weights/cutoff. Python callers constructing `PeriodicGraph` manage graph refresh themselves; see [Python](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/python.md).
 
 ## 13. Binary restart
 
@@ -414,4 +414,4 @@ These controls retain physical cutoff, species and energy terms. Direct radial e
 
 Synchronize Python updates across nodes. Reinstall/rebuild C++ updates, and start fresh processes from an identified version. Existing processes retain loaded modules/plans.
 
-See [MPI deployment](multi_gpu.md) for launch commands. Retain complete commands, `lmp -h`, model metadata, binding and logs, then use the [error guide](troubleshooting.md).
+See [MPI deployment](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md) for launch commands. Retain complete commands, `lmp -h`, model metadata, binding and logs, then use the [error guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/troubleshooting.md).

@@ -6,17 +6,17 @@ supported ordinary ICTC, MH-1 and OMat checkpoints using an embedded Python HPX
 runtime and Kokkos/CUDA data preparation. A separate LibTorch/AOTInductor route
 loads exported `.pt2` or legacy TorchScript cores.
 
-The [English manual](../docs/manual/en/README.md) and
-[中文说明书](../docs/manual/README.md) cover
-[installation and build](../docs/manual/en/installation.md),
-[all native interface options](../docs/manual/en/lammps.md),
-[MPI and multi-GPU execution](../docs/manual/en/multi_gpu.md),
-[troubleshooting](../docs/manual/en/troubleshooting.md) and
-[validated scope](../docs/manual/en/validation.md).
-MH-1 has a dedicated [inference/fine-tuning/deployment chapter](../docs/manual/en/mh1.md).
-OMat-0 has a dedicated [training/inference/weights/deployment chapter](../docs/manual/en/omat0.md).
-Start with the [runnable examples](../examples/lammps/README.en.md).
-The [older build reference](docs/BUILD_AND_RUN.md) retains exported-core details.
+The [English manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) and
+[中文说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md) cover
+[installation and build](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md),
+[all native interface options](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md),
+[MPI and multi-GPU execution](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md),
+[troubleshooting](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/troubleshooting.md) and
+[validated scope](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/validation.md).
+MH-1 has a dedicated [inference/fine-tuning/deployment chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md).
+OMat-0 has a dedicated [training/inference/weights/deployment chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md).
+Start with the [runnable examples](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md).
+The [older build reference](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/lammps_user_mfftorch/docs/BUILD_AND_RUN.md) retains exported-core details.
 
 ## What It Provides
 
@@ -222,8 +222,8 @@ Reinstall the updated `USER-MFFTORCH` package and matching CMake modules, rebuil
 the complete LAMMPS binary and start fresh processes to expose these CLI options,
 the auto workspace default and reverse-packing default. Updating Python alone
 does not add new CLI values or defaults to an older executable. The
-[English manual](../docs/manual/en/lammps.md#channel-projection-for-ordinary-models)
-and [Chinese manual](../docs/manual/lammps.md#普通模型的通道投影) describe the
+[English manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md#channel-projection-for-ordinary-models)
+and [Chinese manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md#普通模型的通道投影) describe the
 configuration and fallback controls.
 
 ## Generated operators for exported cores
@@ -319,7 +319,7 @@ Some LAMMPS versions also require adding `USER-MFFTORCH` to package lists in
 
 ## Build
 
-Set `KOKKOS_ARCH` to the option for the deployment GPU. See the [build guide](docs/BUILD_AND_RUN.md#52-选择-gpu-架构).
+Set `KOKKOS_ARCH` to the option for the deployment GPU. See the [build guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/lammps_user_mfftorch/docs/BUILD_AND_RUN.md#52-选择-gpu-架构).
 
 ```bash
 cd /path/to/lammps

@@ -1,10 +1,10 @@
 # MACE-OMat-0: Training, Inference, Weights and LAMMPS
 
-English · [简体中文](../omat0.md) · [Manual](README.md) · [LAMMPS options](lammps.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md) · [Manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) · [LAMMPS options](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md)
 
 This chapter covers the complete **MACE-OMat-0** workflow: inspect a native model, fine-tune its original parameters through HPX half bonds and save them, prepare frozen HPX inference, and deploy through `mff/torch/kk native_periodic`.
 
-For a complete single cell, start frozen inference with [`prepare_inference` / `mff-infer`](inference.md) and `model_kind="omat"`. One tile reuses the original OMat fast path. For two-layer models, larger pages retain complete two-hop geometry while updating owners and one-hop neighbors in layer one, then owners in layer two. `mff-omat-infer` also defaults to auto and retains its dedicated radial and inner workspace controls. The model-level `load_omat` / `prepare_omat_inference` interfaces below remain available.
+For a complete single cell, start frozen inference with [`prepare_inference` / `mff-infer`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md) and `model_kind="omat"`. One tile reuses the original OMat fast path. For two-layer models, larger pages retain complete two-hop geometry while updating owners and one-hop neighbors in layer one, then owners in layer two. `mff-omat-infer` also defaults to auto and retains its dedicated radial and inner workspace controls. The model-level `load_omat` / `prepare_omat_inference` interfaces below remain available.
 
 ## 1. Two execution paths
 
@@ -22,7 +22,7 @@ The ordinary `mff-train --resume-checkpoint` expects an ICTC dictionary checkpoi
 
 ## 2. Supported models and environment
 
-Use the [installation guide](installation.md), including caches and `.[hp,train,conversion]`. The frozen OMat adapter covers:
+Use the [installation guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md), including caches and `.[hp,train,conversion]`. The frozen OMat adapter covers:
 
 - Single-head, two-density-interaction `ScaleShiftMACE`.
 - `RealAgnosticDensityInteractionBlock` followed by `RealAgnosticDensityResidualInteractionBlock`.
@@ -170,7 +170,7 @@ loader = DataLoader(dataset, batch_size=16, collate_fn=dataset.collate_fn)
 
 Existing custom raw directed batches remain supported and report `directed`. Switch their data preparation to the default dataset entry above to remove the directed-edge collation and transfer cost. Manual `OMatTrainingTopology.from_mace` and explicit `topology=` remain available; conflicting explicit and embedded snapshots are rejected. Radial values and gates still use current coordinates and current weights on every forward.
 
-The command-line training example is [`examples/omat_training.py`](../../../examples/omat_training.py):
+The command-line training example is [`examples/omat_training.py`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/omat_training.py):
 
 ```sh
 python examples/omat_training.py --checkpoint /models/mace-omat-0-medium.model \
@@ -383,7 +383,7 @@ The CLI loads FP32 positions/cells. Match that geometry when comparing Python ou
 
 ## 10. Single/multiple GPU LAMMPS
 
-Build the [dedicated interface](installation.md); no `.pt2` export is required. Save the following as `in.omat0`, using a `system.data` whose type order is O, Mg:
+Build the [dedicated interface](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md); no `.pt2` export is required. Save the following as `in.omat0`, using a `system.data` whose type order is O, Mg:
 
 ```lammps
 units metal
@@ -414,9 +414,9 @@ export CUDA_VISIBLE_DEVICES=0
 bash "$HPX_ROOT/examples/lammps/run_rank.sh" "$HPX_LMP" -in in.omat0
 ```
 
-For multiple GPUs, use one rank per GPU and default `mpi_mode layer`; see [binding](multi_gpu.md). Native outputs include FP64 energy with E0/ZBL, forces, atomic energy and global virial. LAMMPS pressure is in bar. Per-atom `stress/atom` is unsupported. Two ranks sharing one GPU test functionality rather than multi-GPU scaling.
+For multiple GPUs, use one rank per GPU and default `mpi_mode layer`; see [binding](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md). Native outputs include FP64 energy with E0/ZBL, forces, atomic energy and global virial. LAMMPS pressure is in bar. Per-atom `stress/atom` is unsupported. Two ranks sharing one GPU test functionality rather than multi-GPU scaling.
 
-See [examples](../../../examples/lammps/README.en.md) and [the interface chapter](lammps.md) for NVE/NVT/NPT, neighbors and binary restart. Continue with the same `.model`/pair settings and original velocities.
+See [examples](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md) and [the interface chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md) for NVE/NVT/NPT, neighbors and binary restart. Continue with the same `.model`/pair settings and original velocities.
 
 ## 11. Validation and troubleshooting
 
@@ -430,4 +430,4 @@ Compare identical weights, coordinates, cells, head, species, cutoff, E0 and ZBL
 - Incorrect values after updates: refresh graphs or frozen plans.
 - ScriptFunction serialization: copy/package the native model with the compatibility-field treatment above.
 
-HPX training, topology batching, recovery, complete model saving and updated-weight frozen inference/LAMMPS workflows are validated on the 4090; see [validation](validation.md) for criteria and coverage. The earlier inference `live` rounding observation remains separate. Demonstration losses are not material-accuracy or convergence results and do not replace stability checks on real systems.
+HPX training, topology batching, recovery, complete model saving and updated-weight frozen inference/LAMMPS workflows are validated on the 4090; see [validation](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/validation.md) for criteria and coverage. The earlier inference `live` rounding observation remains separate. Demonstration losses are not material-accuracy or convergence results and do not replace stability checks on real systems.

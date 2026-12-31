@@ -1,6 +1,6 @@
 # MPI、多 GPU 与大体系
 
-原生入口现默认自动选择完整单块或容量分页。兼容的多层普通模型分页时使用逐层 rolling，当前工作区按预算放在 GPU 或 CPU，其余保持既有容量算法。所有 rank 使用相同 profile、schedule 和检查点 storage，允许各 rank 的页数不同；空 owner rank 也参与规定的逐层交换。切回完整图或原 prefix 的参数见[默认推理调度](inference.md)。
+原生入口现默认自动选择完整单块或容量分页。兼容的多层普通模型分页时使用逐层 rolling，当前工作区按预算放在 GPU 或 CPU，其余保持既有容量算法。所有 rank 使用相同 profile、schedule 和检查点 storage，允许各 rank 的页数不同；空 owner rank 也参与规定的逐层交换。切回完整图或原 prefix 的参数见[默认推理调度](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)。
 
 双层普通模型的 owner 分页在使用 device 检查点时缓存第一层输出的标量部分。末层计算直接读取这个标量块和交换后的投影特征，再把局部读出的伴随留到全局投影伴随返回后一起回传。因此仍有三次页遍历，第一层节点伴随只计算一次。未命中下述消息缓存时，第一层消息计算两次。标量缓存使用 FP32，并原地复用为读出伴随，每次能量与力调用结束后释放。设 `HPX_MPI_DEFER_FIRST_READOUT=0` 可保留 auto 分页并恢复原来的第一层重算顺序。
 
@@ -106,15 +106,15 @@ export HPX_NATIVE_HOST_PAIR_CHANNEL=1
 
 原生双层 MH-1 分页默认省去模型未读取的通用邻接数组，保留 MH-1 自己的分块有向邻接与归约顺序。MPI 启动前设置 `HPX_NATIVE_PAGE_CSR=torch` 可恢复原准备路径。OMat-0 默认保留原稳定排序；显式设置 `HPX_NATIVE_PAGE_CSR=stable` 可选择输出顺序相同的页内整数排序，设备或行大小不支持时使用原排序。该设置只作用于原生分页适配器。
 
-[English](en/multi_gpu.md) · 简体中文
+[English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md) · 简体中文
 
-[返回说明书](README.md) · [原生接口](lammps.md)
+[返回说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md) · [原生接口](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)
 
 ## 1. 一个 MPI rank 使用一张 GPU
 
 HPX 原生接口在每个 rank 的当前 CUDA 设备上建立模型计划。推荐每 GPU 一个 rank，每个 rank 只看见自己的一张卡，然后使用 `-k on g 1`。
 
-仓库提供 [run_rank.sh](../../examples/lammps/run_rank.sh)。它只负责 GPU 选择和原生 Kokkos 启动参数，不申请资源、不下载模型、不修改模型。
+仓库提供 [run_rank.sh](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/run_rank.sh)。它只负责 GPU 选择和原生 Kokkos 启动参数，不申请资源、不下载模型、不修改模型。
 
 ### 作业内共享可见 GPU 列表
 
@@ -264,7 +264,7 @@ pair_style mff/torch/kk 6.0 cuda native_periodic receiver_workspace full
 
 普通模型的 `channel_projection auto` 在隐藏角阶 `Lh ≥ 2` 且 `C ≥ 64` 时固定使用严格 FP32 cuBLAS，使分域后局部行数的变化不再触发通道投影实现切换。该规则不要求 C 是 32 的倍数，也不限制为双层模型。用 `channel_projection legacy` 恢复旧投影调度，或用 `cublas/triton` 显式选择实现。
 
-新 C++ 接口默认 `degree_workspace auto`，仅对隐藏 `Lh ≥ 2`、`C ≥ 128` 且 C 是 64 倍数的普通模型启用角阶工作区。`channel_projection legacy` 或 `triton` 使 auto 工作区关闭。显式 `degree_workspace yes/no` 保留原选择，其中实际生效的 yes 不兼容 Triton。Python 专用构造函数默认仍为 False，显式 None 才请求 auto，因此旧二进制省略 false 的行为仍可兼容。参数完整说明和二进制更新要求见 [LAMMPS 专章](lammps.md#普通模型的通道投影)。
+新 C++ 接口默认 `degree_workspace auto`，仅对隐藏 `Lh ≥ 2`、`C ≥ 128` 且 C 是 64 倍数的普通模型启用角阶工作区。`channel_projection legacy` 或 `triton` 使 auto 工作区关闭。显式 `degree_workspace yes/no` 保留原选择，其中实际生效的 yes 不兼容 Triton。Python 专用构造函数默认仍为 False，显式 None 才请求 auto，因此旧二进制省略 false 的行为仍可兼容。参数完整说明和二进制更新要求见 [LAMMPS 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md#普通模型的通道投影)。
 
 普通模型 `FrozenInference` 的 MPI 显式伴随默认在最后一次读取入队后释放死临时张量，供反向通信复用分配器缓存。用 `ICTC_HP_RELEASE_ADJOINT_SCRATCH=0` 恢复此前寿命。无 feature exchange 的单卡调用和 recorded 路径保持不变；流同步、数值运算与张量 dtype 也保持不变。
 

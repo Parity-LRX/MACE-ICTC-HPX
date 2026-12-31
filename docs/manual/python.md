@@ -1,8 +1,8 @@
 # Python、训练与模型准备
 
-[English](en/python.md) · 简体中文 · **[MH-1 专章](mh1.md)**
+[English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/python.md) · 简体中文 · **[MH-1 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md)**
 
-[返回说明书](README.md) · [API 全表](../HP_API.md) · [LAMMPS](lammps.md)
+[返回说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md) · [API 全表](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/HP_API.md) · [LAMMPS](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)
 
 ## 1. 命名与入口
 
@@ -21,7 +21,7 @@ from mace_ictc.hp import (
 
 安装提供七个 console entry point：`mff-train`、`mff-preprocess`、`mff-convert-mace`、`mff-export-aoti`、`mff-export-core`、`mff-infer`、`mff-omat-infer`。可以用各自的 `--help` 查看当前安装版本的完整参数。
 
-已有 checkpoint 的冻结推理默认从 **[`prepare_inference` / `mff-infer`](inference.md)** 开始，统一支持普通模型、OMat-0 和 MH-1。单块走原快路径，多层分页按结构选择 GPU rolling 或 prefix；CLI 保留 speed 和原 prefix。下文的 `prepare_periodic` 是模型对象级训练/推理接口，保持原有语义。
+已有 checkpoint 的冻结推理默认从 **[`prepare_inference` / `mff-infer`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)** 开始，统一支持普通模型、OMat-0 和 MH-1。单块走原快路径，多层分页按结构选择 GPU rolling 或 prefix；CLI 保留 speed 和原 prefix。下文的 `prepare_periodic` 是模型对象级训练/推理接口，保持原有语义。
 
 ## 2. 独立算子
 
@@ -37,7 +37,7 @@ from mace_ictc.hp import (
 
 TP 路径顺序由 `op.paths` 定义，门控宽度用 `op.gate_width`，输出宽度用 `op.output_width`。不要按通道数自行猜测路径数。
 
-`ir_mul` 与 `mul_ir` 描述内存布局，不是不同角基。把布局转换的耗时计入相应调用。详细形状、固定 TP 基础系数要求、ordinary/mixed autograd 覆盖见 [HP_API](../HP_API.md)。
+`ir_mul` 与 `mul_ir` 描述内存布局，不是不同角基。把布局转换的耗时计入相应调用。详细形状、固定 TP 基础系数要求、ordinary/mixed autograd 覆盖见 [HP_API](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/HP_API.md)。
 
 ```bash
 python examples/operators.py --lmax 3 --edges 257
@@ -262,9 +262,9 @@ mff-train --data-dir /data/hpx-processed --resume-checkpoint /models/model.recov
 
 ## 10. MH-1 后训练的 Python 入口
 
-完整的 head/元素检查、图准备、冻结推理、微调、恢复和模型打包见 **[MH-1 专章](mh1.md)**。
+完整的 head/元素检查、图准备、冻结推理、微调、恢复和模型打包见 **[MH-1 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md)**。
 
-原生 MH-1 `.model` 不是普通 ICTC 字典 checkpoint，不能直接把它填进普通 CLI 的 `--resume-checkpoint`。当前 MH-1 后训练通过 [`FoundationTrainHP`](../../mace_ictc/interfaces/foundation_training.py) 和 `prepare_training_graph` 使用原生参数：
+原生 MH-1 `.model` 不是普通 ICTC 字典 checkpoint，不能直接把它填进普通 CLI 的 `--resume-checkpoint`。当前 MH-1 后训练通过 [`FoundationTrainHP`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/mace_ictc/interfaces/foundation_training.py) 和 `prepare_training_graph` 使用原生参数：
 
 ```python
 import torch
@@ -295,7 +295,7 @@ optimizer.step()
 
 更换图时使用 `prepared.with_graph(new_mace_batch)`，优化的对象始终是 canonical `training_model.native.parameters()`。保存 state dict 时连同原始架构/head/元素元数据保留；单独的 state dict 不是可直接供原生 LAMMPS 加载的完整 MACE 模型文件。完成模型打包后重新做 `run 0` 的对应检查。
 
-OMat 的 `OMatTrainHP`、显式半键参数训练、FP64 能量、保存恢复和冻结推理见 **[OMat-0 专章](omat0.md)**。普通训练 CLI 不自动识别该密度架构。
+OMat 的 `OMatTrainHP`、显式半键参数训练、FP64 能量、保存恢复和冻结推理见 **[OMat-0 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md)**。普通训练 CLI 不自动识别该密度架构。
 
 ## 11. 普通 MACE 转换成 ICTC
 
@@ -313,7 +313,7 @@ mff-convert-mace \
 
 ## 12. OMat Python 推理
 
-完整训练/推理/部署工作流见 **[OMat-0 独立专章](omat0.md)**。
+完整训练/推理/部署工作流见 **[OMat-0 独立专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md)**。
 
 ```python
 from mace_ictc.hp import prepare_omat_inference

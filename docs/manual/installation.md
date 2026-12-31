@@ -1,8 +1,8 @@
 # 安装与构建
 
-[English](en/installation.md) · 简体中文
+[English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md) · 简体中文
 
-[返回说明书](README.md) · [下一章：Python 与模型准备](python.md)
+[返回说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md) · [下一章：Python 与模型准备](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/python.md)
 
 ## 1. 环境组成
 
@@ -20,7 +20,7 @@ HPX 的 Python 库、LAMMPS 的 C++/Kokkos 扩展和部署时的 Python 解释�
 | MPI | 多 rank LAMMPS | 编译和启动使用同一套 MPI |
 | LAMMPS/Kokkos | MD、分域、邻居和 GPU 原子数据 | 本章配方针对 22 Jul 2025 Update 5 |
 
-CUDA 驱动、PyTorch wheel 内置运行库与外部 `nvcc` 不是同一件事。`torch.version.cuda` 显示 PyTorch 的构建版本，`nvcc --version` 显示扩展编译工具链版本。先核对二者及目标 SM，再构建。验证环境的具体版本和覆盖范围见[验证记录](validation.md)。
+CUDA 驱动、PyTorch wheel 内置运行库与外部 `nvcc` 不是同一件事。`torch.version.cuda` 显示 PyTorch 的构建版本，`nvcc --version` 显示扩展编译工具链版本。先核对二者及目标 SM，再构建。验证环境的具体版本和覆盖范围见[验证记录](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/validation.md)。
 
 LAMMPS 后续版本可能改变 C++/Kokkos 要求；升级时参考其[官方 Kokkos 文档](https://docs.lammps.org/Speed_kokkos.html)，并使用与该 LAMMPS 版本配套的 Kokkos。
 
@@ -181,7 +181,7 @@ grep -E 'MPI_CXX_COMPILER|MPI_.*LIBRARY|Python3_EXECUTABLE|CMAKE_CUDA_COMPILER' 
 -D MKL_LIBRARY=/path/to/python-env/lib/libmkl_rt.so
 ```
 
-不要创建空的“MKL 目录”来消除报错。具体动态库与 `rpath-link` 配置见[排错手册](troubleshooting.md)。
+不要创建空的“MKL 目录”来消除报错。具体动态库与 `rpath-link` 配置见[排错手册](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/troubleshooting.md)。
 
 ## 8. 编译与检查
 
@@ -211,4 +211,4 @@ export PYTHONPATH="$HPX_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
 CMake、首次 JIT、模型转换和 `run 0` 都可能使用大量 CPU 或触发 GPU 初始化。集群上把它们放进 `sbatch` 获得的作业。SSH 登录会话用于同步源码、准备脚本、提交作业和读日志。独占工作站则在明确 GPU 和任务目录后运行。
 
-完成环境配置后，继续 [LAMMPS 示例](../../examples/lammps/README.md) 和[专用接口说明](lammps.md)。
+完成环境配置后，继续 [LAMMPS 示例](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.md) 和[专用接口说明](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)。

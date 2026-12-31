@@ -1,8 +1,8 @@
 # 排错手册
 
-[English](en/troubleshooting.md) · 简体中文
+[English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/troubleshooting.md) · 简体中文
 
-[返回说明书](README.md) · [构建](installation.md) · [LAMMPS](lammps.md)
+[返回说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md) · [构建](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md) · [LAMMPS](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)
 
 ## 1. 先保存最小证据
 

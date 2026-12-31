@@ -1,6 +1,6 @@
 # Troubleshooting
 
-English · [简体中文](../troubleshooting.md) · [Manual](README.md) · [Build](installation.md) · [LAMMPS](lammps.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/troubleshooting.md) · [Manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) · [Build](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md) · [LAMMPS](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md)
 
 ## 1. Retain the relevant evidence
 
@@ -58,7 +58,7 @@ These are environment-specific linking settings. Keep library versions consisten
 | Wrong checkout imported | Inspect `mace_ictc.__file__`; isolate the environment and source path |
 | Missing MACE/e3nn classes | Install compatible conversion dependencies for serialized native models |
 | Legacy e3nn CodeGen buffer error | Use `load_foundation_checkpoint` and retain the source model |
-| `ScriptFunction cannot be pickled` | Use demo state dicts for ordinary generated examples; see [MH-1 packaging](mh1.md#8-package-fine-tuned-weights-as-a-native-model) for native foundation models |
+| `ScriptFunction cannot be pickled` | Use demo state dicts for ordinary generated examples; see [MH-1 packaging](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md#8-package-fine-tuned-weights-as-a-native-model) for native foundation models |
 | `Checkpoint architecture is ..., requested ...` | Match explicit `model_kind` to checkpoint architecture |
 | Head absent | Inspect `heads` and select an existing name |
 | Missing `fitted_E0.csv` | Ordinary checkpoint lacks embedded E0; provide the baseline defined by training/conversion |
@@ -154,7 +154,7 @@ Retain absolute errors, scales and predefined limits. Investigate geometry/mappi
 
 `Use no_grad for periodic energy-only inference`: follow energy-entry execution-mode requirements.
 
-For MH-1 multi-head dtype or serialization errors, follow the [dedicated chapter](mh1.md), including FP32 process defaults and native model packaging.
+For MH-1 multi-head dtype or serialization errors, follow the [dedicated chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md), including FP32 process defaults and native model packaging.
 
 ## 11. Updates appear ineffective
 

@@ -1,6 +1,6 @@
 # Installation and Build
 
-English · [简体中文](../installation.md) · [Manual](README.md) · [Next: Python and models](python.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md) · [Manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) · [Next: Python and models](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/python.md)
 
 ## 1. Software components
 
@@ -18,7 +18,7 @@ The HPX Python library, LAMMPS C++/Kokkos extension and deployment Python interp
 | MPI | Multiple LAMMPS ranks | Use the same MPI for compilation and launch |
 | LAMMPS/Kokkos | MD, domains, neighbors and device atom data | This recipe targets 22 Jul 2025 Update 5 |
 
-The CUDA driver, runtime libraries shipped with a PyTorch wheel and an external `nvcc` are separate components. `torch.version.cuda` reports the PyTorch build version; `nvcc --version` reports the extension compiler version. Check both and the target SM before building. See [validation](validation.md) for exact versions and coverage.
+The CUDA driver, runtime libraries shipped with a PyTorch wheel and an external `nvcc` are separate components. `torch.version.cuda` reports the PyTorch build version; `nvcc --version` reports the extension compiler version. Check both and the target SM before building. See [validation](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/validation.md) for exact versions and coverage.
 
 Later LAMMPS versions may change C++/Kokkos requirements. Consult the [official Kokkos documentation](https://docs.lammps.org/Speed_kokkos.html) and use the Kokkos version shipped with the chosen LAMMPS release.
 
@@ -179,7 +179,7 @@ If Torch CMake reports `MKL_INCLUDE_DIR-NOTFOUND`, provide real installed MKL he
 -D MKL_LIBRARY=/path/to/python-env/lib/libmkl_rt.so
 ```
 
-An empty MKL directory does not resolve the dependency. See [troubleshooting](troubleshooting.md) for shared-library and `rpath-link` configuration.
+An empty MKL directory does not resolve the dependency. See [troubleshooting](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/troubleshooting.md) for shared-library and `rpath-link` configuration.
 
 ## 8. Build and inspect
 
@@ -209,4 +209,4 @@ With venv/Conda, also make `libpython` and the PyTorch wheel's NVIDIA libraries 
 
 CMake, first-use JIT, conversion and `run 0` may consume substantial CPU resources or initialize a GPU. Run them inside an `sbatch` allocation on clusters. Use login SSH sessions for source synchronization, batch preparation, submission and logs. On a dedicated workstation, first identify the assigned GPU and task directory.
 
-Continue with the [LAMMPS example](../../../examples/lammps/README.en.md) and [dedicated interface](lammps.md).
+Continue with the [LAMMPS example](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md) and [dedicated interface](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md).

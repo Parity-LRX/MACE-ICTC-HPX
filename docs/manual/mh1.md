@@ -1,10 +1,10 @@
 # MACE-MH-1：推理、微调与 LAMMPS 部署
 
-[返回说明书](README.md) · [English](en/mh1.md) · [LAMMPS 参数](lammps.md)
+[返回说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md) · [English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md) · [LAMMPS 参数](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)
 
 本章专门说明 **MACE-MH-1** 的 HPX 工作流。MH-1 使用其原生非线性、元素 embedding、径向函数、归一化、ZBL 和多个读出 head；加载原始 `.model` 或完整的微调模型，使用专门的 foundation 适配器。
 
-完整单胞的默认冻结入口为 [`prepare_inference` / `mff-infer`](inference.md)，设置 `model_kind="mh1", head="omat_pbe"`。单块复用原 MH-1 快路径。双层模型的大图分页保留完整两跳几何，第一层只更新中心原子及其一跳邻居，第二层只更新中心原子。下文的 `prepare_mh1_inference` 保留其专用数据字典接口，训练方式保持不变。
+完整单胞的默认冻结入口为 [`prepare_inference` / `mff-infer`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)，设置 `model_kind="mh1", head="omat_pbe"`。单块复用原 MH-1 快路径。双层模型的大图分页保留完整两跳几何，第一层只更新中心原子及其一跳邻居，第二层只更新中心原子。下文的 `prepare_mh1_inference` 保留其专用数据字典接口，训练方式保持不变。
 
 ## 1. 选择入口
 
@@ -21,7 +21,7 @@
 
 ## 2. 安装并检查模型
 
-环境依赖和缓存设置沿用[安装说明](installation.md)。在已分配的 GPU 环境运行，安装 `.[hp,train,conversion]`，并从模型提供方取得合法使用的 MH-1 权重。
+环境依赖和缓存设置沿用[安装说明](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md)。在已分配的 GPU 环境运行，安装 `.[hp,train,conversion]`，并从模型提供方取得合法使用的 MH-1 权重。
 
 ```python
 import torch
@@ -190,9 +190,9 @@ prepared = training_model.prepare_training_graph(
 
 底层 `prepare_mh1_training` 还暴露 `tabulate_radial=False` 以直接计算径向基底；这是该函数的参数，不是 `FoundationTrainHP.prepare_training_graph` 的额外关键字。
 
-从 `0.2.17.dev16` 起，推理和表路径训练的默认 `min_bond_A` 为 `0.05` Å。准备计划时显式传入 `min_bond_A=0.5` 可使用旧下界；短于所选下界的键保留原始径向回退。
+推理和表路径训练的默认 `min_bond_A` 为 `0.05` Å。准备计划时显式传入 `min_bond_A=0.5` 可使用旧下界；短于所选下界的键保留原始径向回退。
 
-从 `0.2.17.dev15` 起，MH-1 训练默认融合密度归一化、残差相加及其一阶/混合二阶伴随，并分别计算径向网络的 FP64 值、斜率和曲率线性映射，避免为反传保留拼接副本。元素数量和原子数量不改变这两项默认调度；完整元素库、canonical 参数和 checkpoint 格式保持一致。每一步仍从当前参数计算学习到的径向系数。
+MH-1 训练默认融合密度归一化、残差相加及其一阶/混合二阶伴随，并分别计算径向网络的 FP64 值、斜率和曲率线性映射，避免为反传保留拼接副本。元素数量和原子数量不改变这两项默认调度；完整元素库、canonical 参数和 checkpoint 格式保持一致。每一步仍从当前参数计算学习到的径向系数。
 
 通过 `FoundationTrainingConfig` 可以独立切换这两项调度。下面恢复此前的归一化和拼接线性实现，供诊断或既有流程复现：
 
@@ -269,14 +269,14 @@ pair_style mff/torch/kk 6.0 cuda native_periodic model_kind mh1 head omat_pbe &
 pair_coeff * * /models/mh1-finetuned.model Li P S
 ```
 
-cutoff 按实际模型修改，元素按 LAMMPS type 顺序填写。完整积分、每原子能、全局压力和 restart 输入见[示例](../../examples/lammps/README.md)。单卡运行：
+cutoff 按实际模型修改，元素按 LAMMPS type 顺序填写。完整积分、每原子能、全局压力和 restart 输入见[示例](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.md)。单卡运行：
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0
 bash "$HPX_ROOT/examples/lammps/run_rank.sh" "$HPX_LMP" -in in.mh1
 ```
 
-多 GPU 每卡一个 MPI rank，使用 `mpi_mode layer` 的逐层特征/伴随通信。资源分配和绑定方式见[MPI 章节](multi_gpu.md)。`radial_bank auto/full/compact` 是 MH-1 的 pair 参数；普通模型的 `degree_workspace` 不是 MH-1 的通用显存开关。
+多 GPU 每卡一个 MPI rank，使用 `mpi_mode layer` 的逐层特征/伴随通信。资源分配和绑定方式见[MPI 章节](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md)。`radial_bank auto/full/compact` 是 MH-1 的 pair 参数；普通模型的 `degree_workspace` 不是 MH-1 的通用显存开关。
 
 ## 10. 验证与常见问题
 
@@ -287,4 +287,4 @@ bash "$HPX_ROOT/examples/lammps/run_rank.sh" "$HPX_LMP" -in in.mh1
 - `ScriptFunction cannot be pickled`：按本章对原生模型副本处理兼容字段，保留原始 checkpoint。
 - 多 rank 的边界力不一致：先在同一结构检查 owned 能量、特征交换和 ghost 力回传。
 
-既有4090验证覆盖了 MH-1 单/双 rank 原生推理和动态换图，详见[验证记录](validation.md)。本章新增流程也已在4090通过：FP64 参考对照、两步合成目标力损失训练、参数/优化器恢复、完整 `.model` 保存重载和微调模型 LAMMPS 运行。接口演示不用于报告材料精度或训练收敛。
+既有4090验证覆盖了 MH-1 单/双 rank 原生推理和动态换图，详见[验证记录](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/validation.md)。本章新增流程也已在4090通过：FP64 参考对照、两步合成目标力损失训练、参数/优化器恢复、完整 `.model` 保存重载和微调模型 LAMMPS 运行。接口演示不用于报告材料精度或训练收敛。

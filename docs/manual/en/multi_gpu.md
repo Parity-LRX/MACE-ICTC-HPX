@@ -1,6 +1,6 @@
 # MPI, Multiple GPUs and Large Systems
 
-The native entry point defaults to automatic full-tile or capacity execution. Compatible deeper ordinary models use layer-wise rolling with budgeted GPU or CPU workspaces when paged; other families retain their established capacity algorithms. Use the same profile, schedule and checkpoint storage on all ranks while allowing different page counts. Empty owner ranks still participate in the ordered layer exchanges. See [default inference scheduling](inference.md) for full-graph and original-prefix overrides.
+The native entry point defaults to automatic full-tile or capacity execution. Compatible deeper ordinary models use layer-wise rolling with budgeted GPU or CPU workspaces when paged; other families retain their established capacity algorithms. Use the same profile, schedule and checkpoint storage on all ranks while allowing different page counts. Empty owner ranks still participate in the ordered layer exchanges. See [default inference scheduling](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md) for full-graph and original-prefix overrides.
 
 Two-layer ordinary owner pages with device checkpoints retain the scalar block of the first node output. The last-stage sweep reads this block and the exchanged projections, then defers the local readout cotangent until the global projection adjoint returns. The three page sweeps evaluate the first node adjoint once. Pages without a message-cache hit evaluate the first message twice. The FP32 scalar bank is reused in place for the readout cotangent and released after every energy-and-force call. Set `HPX_MPI_DEFER_FIRST_READOUT=0` to retain auto paging with the original first-stage replay order.
 
@@ -106,13 +106,13 @@ For the native two-layer route on the matched core, the `mpi_staging kokkos` dev
 
 Native two-layer MH-1 paging omits unused generic incidence arrays by default. MH-1 retains its own blocked directed adjacency and reduction order. Set `HPX_NATIVE_PAGE_CSR=torch` before launching MPI to restore the original preparation route. OMat-0 retains the original stable sort by default. Explicit `HPX_NATIVE_PAGE_CSR=stable` selects integer row sorting with the same output order, falling back to the original sort for unsupported devices or row sizes. This setting applies only to the native paging adapter.
 
-English · [简体中文](../multi_gpu.md) · [Manual](README.md) · [Native interface](lammps.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md) · [Manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) · [Native interface](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md)
 
 ## 1. One MPI rank per GPU
 
 Each native HPX rank prepares its model on the rank's current CUDA device. Use one rank per GPU, expose only its assigned GPU to each rank, and launch with `-k on g 1`.
 
-The supplied [run_rank.sh](../../../examples/lammps/run_rank.sh) selects a GPU and native Kokkos launch options. Resource allocation, model preparation and downloads remain the caller's responsibility.
+The supplied [run_rank.sh](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/run_rank.sh) selects a GPU and native Kokkos launch options. Resource allocation, model preparation and downloads remain the caller's responsibility.
 
 ### A shared visible-device list inside an allocation
 
@@ -262,7 +262,7 @@ This option targets ordinary models. MH-1 and OMat retain their own paging/works
 
 For ordinary models with hidden `Lh ≥ 2` and `C ≥ 64`, `channel_projection auto` keeps channel maps on strict FP32 cuBLAS as local row counts change under domain decomposition. This rule does not require C to be a multiple of 32 and applies to two-layer and deeper models. Select `channel_projection legacy` to restore the previous projection schedule, or `cublas/triton` to choose an implementation explicitly.
 
-The new C++ interface defaults to `degree_workspace auto`, activating only for ordinary models with hidden `Lh ≥ 2`, `C ≥ 128` and C divisible by 64. `channel_projection legacy` or `triton` disables an auto workspace. Explicit `degree_workspace yes/no` retain their previous selection; an active yes workspace cannot use Triton. The dedicated Python constructor still defaults to False, and explicit None requests auto, preserving an old executable's omitted false keyword. See the [dedicated LAMMPS chapter](lammps.md#channel-projection-for-ordinary-models) for options and binary update requirements.
+The new C++ interface defaults to `degree_workspace auto`, activating only for ordinary models with hidden `Lh ≥ 2`, `C ≥ 128` and C divisible by 64. `channel_projection legacy` or `triton` disables an auto workspace. Explicit `degree_workspace yes/no` retain their previous selection; an active yes workspace cannot use Triton. The dedicated Python constructor still defaults to False, and explicit None requests auto, preserving an old executable's omitted false keyword. See the [dedicated LAMMPS chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md#channel-projection-for-ordinary-models) for options and binary update requirements.
 
 Ordinary-model `FrozenInference` releases dead MPI explicit-adjoint scratch after its final reads are queued, allowing reverse communication to reuse allocator-cache blocks. Set `ICTC_HP_RELEASE_ADJOINT_SCRATCH=0` to restore the previous lifetimes. Single-GPU calls without feature exchange and recorded execution retain their existing behavior, as do stream synchronization, arithmetic and tensor dtypes.
 

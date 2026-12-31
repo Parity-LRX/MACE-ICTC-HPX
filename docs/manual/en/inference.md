@@ -1,6 +1,6 @@
 # Default Dynamic Inference and Capacity Scheduling
 
-English · [简体中文](../inference.md) · [Manual](README.md) · [LAMMPS](lammps.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md) · [Manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) · [LAMMPS](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md)
 
 ## Python entry point
 
@@ -124,7 +124,7 @@ Qualified SM80 frozen models with cubic tables, edge degree 3 and at least 64 ch
 
 ## CLI
 
-`mff-infer` reads a single-cell NPZ containing `positions, numbers, batch, source, receiver, units, cell`. Candidate edges and lattice shifts follow the [Python graph contract](python.md). The CLI loads FP32 geometry; Python and LAMMPS also accept FP64 geometry.
+`mff-infer` reads a single-cell NPZ containing `positions, numbers, batch, source, receiver, units, cell`. Candidate edges and lattice shifts follow the [Python graph contract](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/python.md). The CLI loads FP32 geometry; Python and LAMMPS also accept FP64 geometry.
 
 ```bash
 mff-infer model.pth graph.npz result.npz --stress
@@ -150,6 +150,6 @@ pair_style mff/torch/kk 6.0 cuda native_periodic execution_profile capacity &
   capacity_multilayer_schedule prefix capacity_state_storage host
 ```
 
-The interface also accepts `capacity_tile_atoms N` and `capacity_max_tile_atoms N`. Omitted options inherit the corresponding HPX environment variables, allowing older executables to select the runtime profile through their environment. Use the same profile, schedule and storage on every MPI rank; page counts may differ. Neighbor rebuilds, empty owner ranks, original-radial short-bond fallback, global stress and ghost force returns retain their interface protocols. See [LAMMPS](lammps.md) and [multiple GPUs](multi_gpu.md) for deployment.
+The interface also accepts `capacity_tile_atoms N` and `capacity_max_tile_atoms N`. Omitted options inherit the corresponding HPX environment variables, allowing older executables to select the runtime profile through their environment. Use the same profile, schedule and storage on every MPI rank; page counts may differ. Neighbor rebuilds, empty owner ranks, original-radial short-bond fallback, global stress and ghost force returns retain their interface protocols. See [LAMMPS](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md) and [multiple GPUs](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md) for deployment.
 
-With a matching current native binary, two-layer MPI schedules negotiate checkpoint placement and page bounds from available device memory. Host mode retains actual communication boundary rows while GPU pages recompute interior features. This native budget is separate from the full-graph check and nominal page limits on a standalone device. See [boundary paging](multi_gpu.md#boundary-paging-for-two-layer-models).
+With a matching current native binary, two-layer MPI schedules negotiate checkpoint placement and page bounds from available device memory. Host mode retains actual communication boundary rows while GPU pages recompute interior features. This native budget is separate from the full-graph check and nominal page limits on a standalone device. See [boundary paging](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md#boundary-paging-for-two-layer-models).

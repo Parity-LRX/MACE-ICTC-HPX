@@ -1,8 +1,8 @@
 # Native HPX LAMMPS Examples
 
-English · [简体中文](README.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.md)
 
-These examples use `mff/torch/kk native_periodic`. See the [interface manual](../../docs/manual/en/lammps.md) and [installation guide](../../docs/manual/en/installation.md). MH-1 has a [dedicated chapter](../../docs/manual/en/mh1.md).
+These examples use `mff/torch/kk native_periodic`. See the [interface manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md) and [installation guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md). MH-1 has a [dedicated chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md).
 
 ## 1. Environment and paths
 
@@ -109,7 +109,7 @@ mpiexec -np 2 bash "$HPX_ROOT/examples/lammps/run_rank.sh" "$HPX_LMP" \
   -var data /data/system.data -var model /models/model.pth -var elements 'O Mg'
 ```
 
-Use only allocated devices. See [MPI deployment](../../docs/manual/en/multi_gpu.md) for Slurm and per-task GPU masks.
+Use only allocated devices. See [MPI deployment](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/multi_gpu.md) for Slurm and per-task GPU masks.
 
 ## 7. Override input parameters
 
@@ -123,4 +123,4 @@ Use only allocated devices. See [MPI deployment](../../docs/manual/en/multi_gpu.
 ... -var radial_lower 0.6
 ```
 
-The ellipses indicate additions to a complete launch command, not standalone shell commands. See the [native option table](../../docs/manual/en/lammps.md#5-complete-native-option-reference) for applicability.
+The ellipses indicate additions to a complete launch command, not standalone shell commands. See the [native option table](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md#5-complete-native-option-reference) for applicability.

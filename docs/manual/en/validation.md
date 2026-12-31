@@ -1,6 +1,6 @@
 # Validation and Reproduction
 
-English · [简体中文](../validation.md) · [Manual](README.md) · [Installation](installation.md) · [LAMMPS](lammps.md)
+English · [简体中文](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/validation.md) · [Manual](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) · [Installation](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md) · [LAMMPS](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/lammps.md)
 
 This chapter records functional checks for the manual's examples. Internal benchmark scripts, weights, scans and raw results remain separate; the public library contains documentation and usage examples.
 
@@ -25,7 +25,7 @@ Builds, preparation, operators, training examples and LAMMPS checks ran in the 4
 
 ## 2. Start with a clean build
 
-Use separate source/build directories, Python environment and caches as in [installation](installation.md). Check that:
+Use separate source/build directories, Python environment and caches as in [installation](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md). Check that:
 
 1. Installer dry-run leaves target sources unchanged.
 2. `--apply` backs up changed files and registers the package.
@@ -48,13 +48,13 @@ python examples/periodic_model.py --channels 64 --layers 2 --lmax 2 --steps 1
 
 Periodic examples check FP64 energy, nonempty finite parameter gradients from a force loss, and force/stress evaluation after moving an atom and replacing the graph. Their constructed losses demonstrate APIs rather than physical accuracy or convergence.
 
-[prepare_demo.py](../../../examples/lammps/prepare_demo.py) creates the LAMMPS models. Two-layer C65/L1, three-layer C128/L1 and two-layer C48/L3 cover channels not divisible by 32, different depths and angular degrees; all use correlation 3, edge L3 and cutoff 6 Å.
+[prepare_demo.py](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/prepare_demo.py) creates the LAMMPS models. Two-layer C65/L1, three-layer C128/L1 and two-layer C48/L3 cover channels not divisible by 32, different depths and angular degrees; all use correlation 3, edge L3 and cutoff 6 Å.
 
 Generated-operator coverage for `create_model` and frozen native-adjoint coverage are separate checks. Periodic Python examples use `native_inference='auto'`. LAMMPS demo checkpoints are converted from ordinary MACE and require their native adapter.
 
 ## 4. LAMMPS check matrix
 
-Use the [runnable examples](../../../examples/lammps/README.en.md):
+Use the [runnable examples](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.en.md):
 
 | Dimension | Checked |
 |---|---|
@@ -96,15 +96,15 @@ Preserve IDs, velocities, images, timestep and model. Binary restart does not em
 
 After substituting a trained model and real system, compare single/multiple ranks at matching configurations, then check the intended NVT/NPT conditions, timestep, drift, migration, long restart and per-GPU memory. Actual scaling needs distinct GPUs at the corresponding1/2/4/8-rank counts and matched load definitions.
 
-These documentation examples do not establish OOM limits, long-time material properties or measured performance on every NVIDIA SM. See the [MH-1 chapter](mh1.md) for its dedicated fine-tuning/recovery workflow.
+These documentation examples do not establish OOM limits, long-time material properties or measured performance on every NVIDIA SM. See the [MH-1 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md) for its dedicated fine-tuning/recovery workflow.
 
 ## 8. Additional MH-1 workflow validation
 
-Eight additional checks for the [MH-1 chapter](mh1.md) passed on the same 4090: frozen energy/forces/virial, original FP64 reference, training coverage, two force-loss steps, parameter/optimizer recovery, native `.model` reloading and a LAMMPS run with fine-tuned weights. Recovered parameters match exactly; evaluations use the established FP32 acceptance budget. Training targets were constructed for interface verification rather than material-accuracy reporting.
+Eight additional checks for the [MH-1 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md) passed on the same 4090: frozen energy/forces/virial, original FP64 reference, training coverage, two force-loss steps, parameter/optimizer recovery, native `.model` reloading and a LAMMPS run with fine-tuned weights. Recovered parameters match exactly; evaluations use the established FP32 acceptance budget. Training targets were constructed for interface verification rather than material-accuracy reporting.
 
 ## 9. Additional OMat-0 workflow validation
 
-The [OMat-0 chapter](omat0.md) uses complete official OMat-0 medium element banks and an eight-atom periodic MgO structure on the same 4090. Perturbed positions and bonds with nonzero ZBL exercise two native MACE force-loss training steps with constructed targets. The updated weights then undergo these checks:
+The [OMat-0 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/omat0.md) uses complete official OMat-0 medium element banks and an eight-atom periodic MgO structure on the same 4090. Perturbed positions and bonds with nonzero ZBL exercise two native MACE force-loss training steps with constructed targets. The updated weights then undergo these checks:
 
 - Standard ZBL directed-edge energies are promoted before receiver sums, matching an FP64 sum of independently evaluated edges. Force and parameter mixed-derivative checks pass.
 - Canonical parameters and state keys remain intact; scoped hooks are removed after both successful and exceptional calls.

@@ -1,6 +1,6 @@
 # 默认动态推理与容量调度
 
-[English](en/inference.md) · [说明书](README.md) · [LAMMPS](lammps.md)
+[English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/inference.md) · [说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md) · [LAMMPS](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)
 
 ## Python 入口
 
@@ -124,7 +124,7 @@ SM80 上满足前述冻结条件、边角阶为 3 且通道数至少为 64 的�
 
 ## 命令行
 
-`mff-infer` 读取一个周期胞的 NPZ：`positions, numbers, batch, source, receiver, units, cell`。候选边和晶格平移遵循 [Python 图约定](python.md#4-周期图的数据约定)。CLI 使用 FP32 几何，Python 和 LAMMPS 入口还接受 FP64 几何。
+`mff-infer` 读取一个周期胞的 NPZ：`positions, numbers, batch, source, receiver, units, cell`。候选边和晶格平移遵循 [Python 图约定](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/python.md#4-周期图的数据约定)。CLI 使用 FP32 几何，Python 和 LAMMPS 入口还接受 FP64 几何。
 
 ```bash
 mff-infer model.pth graph.npz result.npz --stress
@@ -150,6 +150,6 @@ pair_style mff/torch/kk 6.0 cuda native_periodic execution_profile capacity &
   capacity_multilayer_schedule prefix capacity_state_storage host
 ```
 
-还可传 `capacity_tile_atoms N` 和 `capacity_max_tile_atoms N`。未提供的选项继承同名 HPX 环境变量，因此旧二进制可用环境变量选择运行时调度。所有 MPI rank 使用相同 profile、schedule 和 storage，分页数量可以不同。邻居重建、空 owner rank、短键原径向回退、全局应力和 ghost 力回传仍遵循原接口协议。参数及多卡启动见 [LAMMPS](lammps.md) 和 [多 GPU](multi_gpu.md)。
+还可传 `capacity_tile_atoms N` 和 `capacity_max_tile_atoms N`。未提供的选项继承同名 HPX 环境变量，因此旧二进制可用环境变量选择运行时调度。所有 MPI rank 使用相同 profile、schedule 和 storage，分页数量可以不同。邻居重建、空 owner rank、短键原径向回退、全局应力和 ghost 力回传仍遵循原接口协议。参数及多卡启动见 [LAMMPS](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md) 和 [多 GPU](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md)。
 
-匹配新版原生二进制的双层 MPI 调度会按可用显存协商检查点位置和页上限。host 模式只保留实际通信的边界行，内部特征在 GPU 页内重算。该原生预算与 Python 单卡入口的整图显存检查和名义页上限分别管理，见 [双层边界分页](multi_gpu.md#双层模型的边界分页)。
+匹配新版原生二进制的双层 MPI 调度会按可用显存协商检查点位置和页上限。host 模式只保留实际通信的边界行，内部特征在 GPU 页内重算。该原生预算与 Python 单卡入口的整图显存检查和名义页上限分别管理，见 [双层边界分页](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md#双层模型的边界分页)。

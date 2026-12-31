@@ -1,9 +1,9 @@
 # LAMMPS + Kokkos + LibTorch 完整编译与运行指南
 
-[English: current build guide](../../docs/manual/en/installation.md) · [MH-1 guide](../../docs/manual/en/mh1.md)
+[English: current build guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/installation.md) · [MH-1 guide](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md)
 
-当前 HPX 原生部署主线请使用新的[安装与构建说明](../../docs/manual/installation.md)、
-[LAMMPS 专用接口](../../docs/manual/lammps.md)和[可运行示例](../../examples/lammps/README.md)。
+当前 HPX 原生部署主线请使用新的[安装与构建说明](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md)、
+[LAMMPS 专用接口](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)和[可运行示例](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.md)。
 `mff/torch/kk ... native_periodic` 直接加载支持的 checkpoint，不需要本文件第7节的 `.pt2` 导出。
 
 本文保留 **Kokkos GPU** 与 **USER-MFFTORCH** 的构建细节，以及 LibTorch/AOTI 导出 core 的兼容流程。
@@ -658,7 +658,7 @@ LAMMPS-vs-Python，因为编译器 lowering 会改变浮点运算顺序。
 ## 11. 附录：目录结构速览
 
 ```
-ICTC-O3-HP/
+MACE-ICTC-HPX/
 ├── lammps_user_mfftorch/
 │   ├── src/USER-MFFTORCH/          # 源码
 │   ├── cmake/Modules/Packages/USER-MFFTORCH.cmake

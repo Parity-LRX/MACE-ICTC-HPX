@@ -1,17 +1,17 @@
 # MACE-ICTC-HPX API 与 usage
 
-[English](HP_API.en.md) · 简体中文 · **[MH-1 专章](manual/mh1.md)**
-· **[OMat-0 专章](manual/omat0.md)**
+[English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/HP_API.en.md) · 简体中文 · **[MH-1 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md)**
+· **[OMat-0 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md)**
 
-完整工作流见[HPX 使用说明书](manual/README.md)，特别是
-[LAMMPS 原生专用接口](manual/lammps.md)、[多 GPU 部署](manual/multi_gpu.md)
-和[可运行示例](../examples/lammps/README.md)。HPX 全称为 **High Performance Extreme**。
+完整工作流见[HPX 使用说明书](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/README.md)，特别是
+[LAMMPS 原生专用接口](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)、[多 GPU 部署](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md)
+和[可运行示例](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.md)。HPX 全称为 **High Performance Extreme**。
 
 本文件是算子与整网的详细 API 参考。`mace_ictc.hp` 提供受支持的算子与整网 API；
 `models/` 里的 `_source`、`_plan`、原始 CUDA launch 等内部函数无需由用户调用。
 benchmark 脚本、原始结果和集群任务资料单独保存；公开仓库包含功能回归测试。
 
-已有冻结 checkpoint 默认使用 [`prepare_inference`](manual/inference.md)，普通模型、OMat-0 和 MH-1 共用完整单块/容量调度入口。训练和下列模型级低层接口保持原有语义。
+已有冻结 checkpoint 默认使用 [`prepare_inference`](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md)，普通模型、OMat-0 和 MH-1 共用完整单块/容量调度入口。训练和下列模型级低层接口保持原有语义。
 
 ## API 一览
 
@@ -33,11 +33,11 @@ benchmark 脚本、原始结果和集群任务资料单独保存；公开仓库�
 | `energy_and_forces(model, ...)` | 已建图的完整能量/力计算 | 返回 `energy[B]`、`forces[N,3]`、`atomic_energy[N]` |
 | `PeriodicGraph.from_directed(...)` / `prepare_periodic(model, ...)` | CUDA 周期半键整网调度 | 复用完整双向邻居表，支持能量、力、应力及参数梯度 |
 | `load_omat(...)` / `prepare_omat_inference(...)` | 官方 OMat checkpoint 的动态半键推理 | 完整元素库，默认按缓存预算切换径向表与原始径向网络 |
-| `prepare_mh1_inference(...)` | 原生 MH-1 冻结推理 | 从 `interfaces.mh1_inference` 导入，完整流程见[MH-1 专章](manual/mh1.md) |
+| `prepare_mh1_inference(...)` | 原生 MH-1 冻结推理 | 从 `interfaces.mh1_inference` 导入，完整流程见[MH-1 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md) |
 | `FoundationTrainHP` | MH-1 能量/力微调 | 从 `interfaces.foundation_training` 导入，保留 canonical 参数和二次反传 |
 | `foundation_forward_fp64(...)` | 原生 MACE/OMat 训练前向的 FP64 能量封装 | 从 `interfaces.foundation_energy` 导入；不把冻结 OMat 推理模型变为可训练模型 |
 | `OMatTrainHP` / `prepare_omat_training(...)` | OMat 原始参数的 HPX 力训练 | 默认投影式径向压缩、联合混合伴随、局部 canonical 绑定与 FP64 能量；可切回直接半键 |
-| `OMatTrainingConfig` / `OMatTrainingTopology` | OMat 调度与可复用拓扑 | 当前前向门控、元素 GEMM 与已验证 host 半键；见[OMat-0 专章](manual/omat0.md) |
+| `OMatTrainingConfig` / `OMatTrainingTopology` | OMat 调度与可复用拓扑 | 当前前向门控、元素 GEMM 与已验证 host 半键；见[OMat-0 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md) |
 | `prepare_for_export(model, ...)` | 准备整网 FX/AOTI 导出 | 注册/准备可被导出降级的独立 Triton 算子；不直接生成文件 |
 
 导入 API 不会触发 CUDA 编译。首次实际调用可能生成常量计划并 JIT 编译；冷启动
@@ -353,7 +353,7 @@ Bessel 基底和径向隐藏值，第二层起较大的路径缓冲按输出阶�
 `lmp -var degree_workspace no` 设置输入脚本中的同名变量。
 Python 专用 `KokkosPeriodicHP` 默认仍为False，显式None才请求auto，以保留旧桥省略
 false 参数时的默认关闭及显式no语义。新增CLI auto默认需更新匹配的C++二进制。
-通用 `prepare_periodic` 的默认False不变，完整说明见 [LAMMPS 专章](manual/lammps.md#普通模型的通道投影)。
+通用 `prepare_periodic` 的默认False不变，完整说明见 [LAMMPS 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md#普通模型的通道投影)。
 普通模型的 LAMMPS 层间通信默认使用 `receiver_workspace auto`：存在 ghost 时，
 第一层消息、节点状态和投影路径工作区只保留 owned 行；交换的特征及其伴随保留
 owned 与 ghost 行。该布局支持双层、多层和按角阶复用工作区。
@@ -371,7 +371,7 @@ FP32 特征的原始位模式，奇数宽度只补最后的空槽。传输字不
 无 FP64 部分和的原始 FP32 源行按位成对装入64位载体；FP64 部分和完整保留，
 反向累加顺序与最终转换位置不变，不引入补偿求和或改变模型张量 dtype。
 新增选项和默认行为需要重新安装匹配的 `USER-MFFTORCH` 并重编译原生 LAMMPS 二进制。
-详见 [LAMMPS 选项](manual/lammps.md#反向特征打包与-mpi-临时张量寿命)和[MPI 说明](manual/multi_gpu.md#6-前向打包与反向精度)。
+详见 [LAMMPS 选项](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md#反向特征打包与-mpi-临时张量寿命)和[MPI 说明](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md#6-前向打包与反向精度)。
 
 普通模型 `FrozenInference` 的动态 MPI 显式伴随默认在最后一次读取入队后释放死临时张量，
 让反向交换复用分配器缓存。`ICTC_HP_RELEASE_ADJOINT_SCRATCH=0` 恢复此前的张量寿命；
@@ -558,7 +558,7 @@ CLI 使用 checkpoint 的权重、实际结构和精度。`--generated-layout fu
 将融合 copy 编入新包；已有 `.pt2` 不会因为 Python 配置改变而更新。
 导出保留 owned-energy 接口、动态 N/E 和消息传递深度；通过 CLI 生成的 `.meta`
 也保存 requested layout。`pair_style mff/torch` / `mff/torch/kk` 的完整构建与
-调用见 [接口文档](../lammps_user_mfftorch/README.md)。
+调用见 [接口文档](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/lammps_user_mfftorch/README.md)。
 高 L 推理准备使用有界导出实现：L4/5、cor3 的 SC 使用共享二次前缀、稀疏最终
 耦合及解析一阶伴随；cor2 的非 32 倍数通道、非标量目标也使用稀疏导出路径。
 高 L TP 按输入 degree 和最多两条路径分区，C>=32 再按 32 通道分块，

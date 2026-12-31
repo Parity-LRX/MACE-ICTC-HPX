@@ -1,6 +1,6 @@
 # MACE-ICTC-HPX 使用说明书
 
-[English](en/README.md) · 简体中文
+[English](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/README.md) · 简体中文
 
 HPX 的全称是 **High Performance Extreme**。本说明书从安装、模型准备、Python 训练与推理写到 LAMMPS 的专用 GPU 接口，面向需要实际运行原子模拟的用户。
 
@@ -10,20 +10,20 @@ HPX 的全称是 **High Performance Extreme**。本说明书从安装、模型�
 
 | 文档 | 解决的问题 |
 |---|---|
-| [安装与构建](installation.md) | Python 环境、CUDA/SM、LAMMPS 安装脚本、Kokkos/LibTorch/Python 嵌入式构建 |
-| [Python、训练与模型准备](python.md) | 算子、周期图、力损失二次反传、训练 CLI、MACE 转换、OMat 输入 |
-| [默认动态推理与容量调度](inference.md) | 普通模型、OMat-0、MH-1 的统一入口，单块、GPU rolling、speed/prefix 切换 |
-| **[MACE-MH-1 专章](mh1.md)** | 模型/head 检查、Python 推理、能量/力微调、恢复、打包和 LAMMPS 部署 |
-| **[MACE-OMat-0 专章](omat0.md)** | HPX 半键参数训练、冻结推理、训练恢复、完整权重保存和 LAMMPS 部署 |
-| [LAMMPS 专用接口](lammps.md) | `native_periodic` 完整用法、全部原生选项、模型类型、能量/力/压力、MD 与重启 |
-| [MPI、多 GPU 与大体系](multi_gpu.md) | 每卡一个 rank、GPU 绑定、Slurm、halo、通信缓存、显存和负载排查 |
-| [排错手册](troubleshooting.md) | 根据实际错误信息定位环境、模型、输入、通信与精度问题 |
-| [验证范围与复现](validation.md) | 哪些示例做了实际验证、如何检查动态邻居、能量累加和重启 |
-| [完整 Python API](../HP_API.md) | 参数、布局、导数覆盖及高级调度的详细参考 |
+| [安装与构建](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md) | Python 环境、CUDA/SM、LAMMPS 安装脚本、Kokkos/LibTorch/Python 嵌入式构建 |
+| [Python、训练与模型准备](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/python.md) | 算子、周期图、力损失二次反传、训练 CLI、MACE 转换、OMat 输入 |
+| [默认动态推理与容量调度](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/inference.md) | 普通模型、OMat-0、MH-1 的统一入口，单块、GPU rolling、speed/prefix 切换 |
+| **[MACE-MH-1 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md)** | 模型/head 检查、Python 推理、能量/力微调、恢复、打包和 LAMMPS 部署 |
+| **[MACE-OMat-0 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md)** | HPX 半键参数训练、冻结推理、训练恢复、完整权重保存和 LAMMPS 部署 |
+| [LAMMPS 专用接口](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md) | `native_periodic` 完整用法、全部原生选项、模型类型、能量/力/压力、MD 与重启 |
+| [MPI、多 GPU 与大体系](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/multi_gpu.md) | 每卡一个 rank、GPU 绑定、Slurm、halo、通信缓存、显存和负载排查 |
+| [排错手册](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/troubleshooting.md) | 根据实际错误信息定位环境、模型、输入、通信与精度问题 |
+| [验证范围与复现](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/validation.md) | 哪些示例做了实际验证、如何检查动态邻居、能量累加和重启 |
+| [完整 Python API](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/HP_API.md) | 参数、布局、导数覆盖及高级调度的详细参考 |
 
-首次部署建议先读安装章节，再完整运行一次 [LAMMPS 示例](../../examples/lammps/README.md)。已有模型和 LAMMPS 可直接进入[专用接口](lammps.md)。
-**使用 MH-1 时，直接阅读 [MH-1 推理、微调与部署](mh1.md)。**
-**使用 OMat-0 时，直接阅读 [OMat-0 训练、推理与部署](omat0.md)。**
+首次部署建议先读安装章节，再完整运行一次 [LAMMPS 示例](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/examples/lammps/README.md)。已有模型和 LAMMPS 可直接进入[专用接口](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/lammps.md)。
+**使用 MH-1 时，直接阅读 [MH-1 推理、微调与部署](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md)。**
+**使用 OMat-0 时，直接阅读 [OMat-0 训练、推理与部署](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md)。**
 
 ## 术语速查
 
@@ -50,9 +50,9 @@ HPX 的全称是 **High Performance Extreme**。本说明书从安装、模型�
 | 普通 ICTC 模型的训练/微调 | `mff-train` 或 Python 周期训练 API | ICTC checkpoint，能量/力训练 |
 | 普通 MACE 权重转换 | `mff-convert-mace` | 带架构元数据和 E0 的 ICTC `.pth` |
 | 普通模型的动态能量/力 | `prepare_periodic` | 实时坐标、晶胞及双向邻居图 |
-| MH-1 的推理/微调 | `prepare_mh1_inference` / `FoundationTrainHP` | 原生 MH-1 权重与完整元素库，详见[专章](mh1.md) |
+| MH-1 的推理/微调 | `prepare_mh1_inference` / `FoundationTrainHP` | 原生 MH-1 权重与完整元素库，详见[专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md) |
 | OMat `.model` 的 Python 动态推理 | `load_omat`、`prepare_omat_inference`；或 `mff-omat-infer` | 能量、相互作用能、力 |
-| OMat 原始权重的 HPX 微调 | `OMatTrainHP` / `prepare_omat_training` | canonical 参数、显式半键与混合二次反传，详见[专章](omat0.md) |
+| OMat 原始权重的 HPX 微调 | `OMatTrainHP` / `prepare_omat_training` | canonical 参数、显式半键与混合二次反传，详见[专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/omat0.md) |
 | LAMMPS 的 HPX 原生 GPU 推理 | `mff/torch/kk ... native_periodic` | 直接加载支持的 checkpoint，无需预导出 `.pt2` |
 | 已部署 `.pt2` / TorchScript core | `mff/torch` 或 `mff/torch/kk` 的导出 core 路线 | 使用原导出流程及其元数据 |
 
@@ -84,7 +84,7 @@ mff-omat-infer --help
 
 ## 最小 LAMMPS 原生输入
 
-先按[构建说明](installation.md)得到启用了 `MFF_ENABLE_PERIODIC_HP` 的 LAMMPS，再使用：
+先按[构建说明](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/installation.md)得到启用了 `MFF_ENABLE_PERIODIC_HP` 的 LAMMPS，再使用：
 
 ```lammps
 units metal
