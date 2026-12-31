@@ -9,7 +9,7 @@ pytest.importorskip("matscipy")
 pytest.importorskip("tqdm")
 
 from mace_ictc.cli.preprocess import _merge_shard_h5
-from mace_ictc.data import H5Dataset, preprocessing
+from mace_ictc.data import H5Dataset, collate_fn_h5, preprocessing
 
 
 @pytest.fixture
@@ -89,4 +89,67 @@ def test_bad_shard_rejected_before_overwriting_output(tmp_path, requested, first
     out.write_bytes(b"previous output")
     with pytest.raises(ValueError, match="max_radius"):
         _merge_shard_h5(shards, str(out), max_radius=requested)
+    assert out.read_bytes() == b"previous output"
+
+
+@pytest.mark.parametrize("masks", [(False, False), (False, True), (True, True)])
+def test_merge_stress_counts_and_legacy_links(tmp_path, masks):
+    shards = []
+    for i, labelled in enumerate(masks):
+        path = _shard(tmp_path / f"shard_{i}.h5", 6.)
+        with h5py.File(path, "r+") as f:
+            f.attrs["stress_mask_available"] = True
+            f.attrs["num_stress_labels"] = int(labelled)
+            # Zero stress is a valid label. Only the mask determines availability.
+            f["sample_0"].create_dataset("stress", data=np.zeros((3, 3)))
+            f["sample_0"].create_dataset("stress_mask", data=labelled)
+        shards.append(path)
+    out = str(tmp_path / "processed_train.h5")
+    _merge_shard_h5(shards, out)
+    dataset = H5Dataset("train", tmp_path)
+    assert dataset.stress_mask_available
+    assert dataset.num_stress_labels == sum(masks)
+    assert dataset.has_stress_labels() == any(masks)
+
+    # Older merges kept the links but omitted both summary attributes.
+    with h5py.File(out, "r+") as f:
+        del f.attrs["stress_mask_available"], f.attrs["num_stress_labels"]
+    legacy = H5Dataset("train", tmp_path)
+    assert legacy.num_stress_labels is None
+    assert legacy.has_stress_labels() == any(masks)
+
+
+@pytest.mark.parametrize("legacy_label", [False, True])
+def test_mixed_legacy_shards_do_not_report_a_partial_count(tmp_path, legacy_label):
+    shards = [_shard(tmp_path / name, 6.) for name in ("masked.h5", "legacy.h5")]
+    for i, path in enumerate(shards):
+        with h5py.File(path, "r+") as f:
+            g = f["sample_0"]
+            g["A"], g["y"], g["force"] = [1, 1], 0., np.zeros((2, 3))
+            g["cell"], g["edge_dst"], g["edge_shifts"] = np.eye(3), [1, 0], np.zeros((2, 3))
+            if i == 0 or legacy_label:
+                g["stress"] = np.zeros((3, 3))
+    with h5py.File(shards[0], "r+") as f:
+        f.attrs["stress_mask_available"] = True
+        f.attrs["num_stress_labels"] = 0
+        f["sample_0"].create_dataset("stress_mask", data=False)
+    _merge_shard_h5(shards, str(tmp_path / "processed_train.h5"))
+    dataset = H5Dataset("train", tmp_path)
+    assert dataset.num_stress_labels is None
+    assert dataset.has_stress_labels() == legacy_label
+    batch = collate_fn_h5([dataset[0], dataset[1]])
+    assert batch[-1]["stress_mask"].tolist() == [False, legacy_label]
+
+
+@pytest.mark.parametrize("count", [None, -1, 2, 0.5])
+def test_invalid_stress_count_preserves_previous_merge(tmp_path, count):
+    shard = _shard(tmp_path / "shard.h5", 6.)
+    with h5py.File(shard, "r+") as f:
+        f.attrs["stress_mask_available"] = True
+        if count is not None:
+            f.attrs["num_stress_labels"] = count
+    out = tmp_path / "processed_train.h5"
+    out.write_bytes(b"previous output")
+    with pytest.raises(ValueError, match="num_stress_labels"):
+        _merge_shard_h5([shard], str(out))
     assert out.read_bytes() == b"previous output"

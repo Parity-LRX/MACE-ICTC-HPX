@@ -422,6 +422,7 @@ class H5Dataset(Dataset):
                 self._sample_ids_contiguous = sample_ids == list(range(len(sample_ids)))
                 self.num_samples = len(self._sample_keys)
             self.stress_mask_available = bool(f.attrs.get('stress_mask_available', False))
+            self._linked_samples = isinstance(f.get(self._sample_key(0), getlink=True), h5py.ExternalLink)
             self.num_stress_labels = (
                 int(f.attrs['num_stress_labels']) if self.stress_mask_available else None
             )
@@ -609,13 +610,27 @@ class H5Dataset(Dataset):
             return f"sample_{int(idx)}"
         return self._sample_keys[int(idx)]
 
+    def has_stress_labels(self) -> bool:
+        """Check label availability only when a training objective needs stress."""
+        if self.num_stress_labels is not None:
+            return self.num_stress_labels > 0
+        # Older external-link merges dropped the root count but kept the masks.
+        # For frames predating masks, only an actual stress dataset is a label.
+        with h5py.File(self.file_path, "r") as f:
+            for idx in range(self.num_samples):
+                sample = f[self._sample_key(idx)]
+                if "stress" in sample and ("stress_mask" not in sample or bool(sample["stress_mask"][()])):
+                    return True
+        return False
+
     def __getitem__(self, idx):
         if self._h5_file is None:  # Multi-process safe initialization
             self._h5_file = h5py.File(self.file_path, 'r')
 
         idx = int(idx)
         g = self._h5_file[self._sample_key(idx)]
-        if 'stress' in g:
+        has_stress = 'stress' in g
+        if has_stress:
             stress = torch.from_numpy(g['stress'][:]).double()
         else:
             stress = torch.zeros((3, 3), dtype=torch.float64)
@@ -631,7 +646,10 @@ class H5Dataset(Dataset):
             'stress': stress,
         }
         if 'stress_mask' in g:
-            out['stress_mask'] = torch.as_tensor(bool(g['stress_mask'][()]), dtype=torch.bool)
+            out['stress_mask'] = torch.as_tensor(has_stress and bool(g['stress_mask'][()]), dtype=torch.bool)
+        elif self._linked_samples:
+            # A mixed legacy/new batch still needs exactly one mask per graph.
+            out['stress_mask'] = torch.tensor(has_stress, dtype=torch.bool)
         for canonical, aliases, dtype in (
             ("dispersion_edge_src", ("dispersion_edge_src", "disp_edge_src"), torch.long),
             ("dispersion_edge_dst", ("dispersion_edge_dst", "disp_edge_dst"), torch.long),

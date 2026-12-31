@@ -114,9 +114,19 @@ def _merge_shard_h5(shard_h5_paths, out_h5, max_radius=None):
     if not shard_h5_paths:
         raise ValueError("Cannot infer a neighbor graph from an empty shard list")
     rcut = None if max_radius is None else _check_max_radius(max_radius, "Shard merge")
+    stress_labels = 0
+    all_masks_known = True
     for src in shard_h5_paths:
         with h5py.File(src, "r") as shard:
             rcut = _check_max_radius(shard.attrs.get("max_radius"), src, rcut)
+            if not shard.attrs.get("stress_mask_available", False):
+                # Legacy shards have no verified count. Never publish a partial total.
+                all_masks_known = False
+                continue
+            count = shard.attrs.get("num_stress_labels")
+            if not isinstance(count, (int, np.integer)) or not 0 <= count <= len(shard):
+                raise ValueError(f"{src} has invalid num_stress_labels={count!r}")
+            stress_labels += int(count)
 
     node_counts = []
     edge_counts = []
@@ -133,6 +143,9 @@ def _merge_shard_h5(shard_h5_paths, out_h5, max_radius=None):
                     fo[f"sample_{gi}"] = h5py.ExternalLink(src_abs, f"sample_{j}")
                     gi += 1
         fo.attrs["max_radius"] = rcut
+        if all_masks_known:
+            fo.attrs["stress_mask_available"] = True
+            fo.attrs["num_stress_labels"] = stress_labels
     np.savez(
         out_h5 + ".counts.npz",
         node_counts=np.array(node_counts, dtype=np.int64),

@@ -1028,7 +1028,7 @@ def main(argv=None):
     requests_stress = args.stress_weight > 0.0 or (
         args.stage_two and args.swa_stress_weight is not None and args.swa_stress_weight > 0.0
     )
-    if requests_stress and getattr(train_ds, "num_stress_labels", None) == 0:
+    if requests_stress and not train_ds.has_stress_labels():
         raise ValueError(
             "stress loss was requested, but the training data contains no stress/virial labels; "
             "missing stress metadata is no longer treated as a physical zero-stress target"
@@ -1394,7 +1394,7 @@ def main(argv=None):
             training_state=bool(args.resume_training_state),
             strict=not args.finetune,
         )
-        if trainer.c > 0 and getattr(train_ds, "num_stress_labels", None) == 0:
+        if trainer.c > 0 and not requests_stress and not train_ds.has_stress_labels():
             raise ValueError("Resumed stress loss requires training data with stress/virial labels")
     if args.eval_only:
         va = trainer._val_pass()

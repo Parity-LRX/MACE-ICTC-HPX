@@ -1657,6 +1657,11 @@ class ForceTrainer:
         self.model.train()
         self._maybe_activate_stage_two(epoch)
         n_batches = len(self.train_loader)
+        # Rank zero may be the only rank configured with a recovery path.
+        # Agree on its schedule once, without a collective on every update.
+        recovery_interval = self.checkpoint_interval_steps if self.checkpoint_path is not None else 0
+        if self._dist_ready():
+            recovery_interval = int(self._broadcast_float(recovery_interval))
         metric_sums = self._new_metric_sums()
         t0 = time.time()
         seen = 0
@@ -1686,7 +1691,8 @@ class ForceTrainer:
                 accumulation_count = 0
                 self._step_scheduler_after_batch()
                 self._update_averaged_states(epoch)
-                self._save_recovery_checkpoint(epoch)
+                if recovery_interval and self.global_step % recovery_interval == 0:
+                    self._save_recovery_checkpoint(epoch)
             self._accumulate_metric_sums(metric_sums, out)
             seen += 1
             step_validation = (
@@ -2182,13 +2188,9 @@ class ForceTrainer:
         torch.save(ckpt, path)
 
     def _save_recovery_checkpoint(self, epoch: int) -> None:
-        """Atomically replace the periodic resume checkpoint after an optimizer step."""
-        if (
-            self.checkpoint_interval_steps <= 0
-            or self.checkpoint_path is None
-            or not self.main_process
-            or self.global_step % self.checkpoint_interval_steps != 0
-        ):
+        """Reduce current graph statistics on all ranks, then atomically save on rank zero."""
+        self._sync_dispersion_graph_observation()
+        if not self.main_process or self.checkpoint_path is None:
             return
         stem, ext = os.path.splitext(self.checkpoint_path)
         path = f"{stem}.recovery{ext or '.pth'}"

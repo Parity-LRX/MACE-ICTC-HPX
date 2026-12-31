@@ -54,3 +54,35 @@ def test_ddp_validation_checkpoints(tmp_path, interval):
         stats = checkpoint["training_hyperparameters"]["dispersion_training_graph_observation"]
         assert stats["scope"] == "distributed"
         assert stats["observed_batches"] == 3
+
+
+def _run_recovery(rank, directory):
+    dist.init_process_group("gloo", init_method=(directory / "init").as_uri(),
+                            world_size=2, rank=rank, timeout=timedelta(seconds=15))
+    try:
+        model = DistributedDataParallel(torch.nn.Linear(1, 1), broadcast_buffers=False)
+        data = [torch.tensor([[float(rank + 1)]])] * 3
+        trainer = _DistributedTrainer(
+            model, data, device="cpu", operator_plan="reference", log_interval=0,
+            distributed=True, rank=rank, world_size=2, main_process=(rank == 0),
+            checkpoint_path=str(directory / "model.pth") if rank == 0 else None,
+            checkpoint_interval_steps=2 if rank == 0 else 0,
+        )
+        # No validation before the save. Historical counts were already reduced.
+        trainer._restore_dispersion_graph_observation({"observed_batches": 5})
+        trainer._dispersion_graph_observation["observed_batches"] = rank + 1
+        trainer.train_epoch(0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="Requires Gloo")
+def test_ddp_recovery_sums_ranks_and_preserves_history_once(tmp_path):
+    mp.spawn(_run_recovery, args=(tmp_path,), nprocs=2, join=True)
+    path = tmp_path / "model.recovery.pth"
+    assert not (tmp_path / "model.recovery.pth.tmp").exists()
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    assert checkpoint["global_step"] == 2
+    stats = checkpoint["training_hyperparameters"]["dispersion_training_graph_observation"]
+    assert stats["scope"] == "distributed"
+    assert stats["observed_batches"] == 5 + 1 + 2
