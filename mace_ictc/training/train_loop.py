@@ -1865,18 +1865,24 @@ class ForceTrainer:
                     for k, v in ckpt["e3trans_swa_state_dict"].items()
                 }
                 self._swa_n = int(ckpt.get("swa_n_averaged", self._swa_n))
-            self._stage_two_active = bool(
-                ckpt.get("training_hyperparameters", {}).get("stage_two_active", self._stage_two_active)
-            )
-            self._stage_two_activated_epoch = ckpt.get(
-                "training_hyperparameters", {}
-            ).get("stage_two_activated_epoch", self._stage_two_activated_epoch)
-            self._stage_two_activated_step = ckpt.get(
-                "training_hyperparameters", {}
-            ).get("stage_two_activated_step", self._stage_two_activated_step)
-            self._restore_dispersion_graph_observation(
-                ckpt.get("training_hyperparameters", {}).get("dispersion_training_graph_observation", None)
-            )
+            hp = ckpt.get("training_hyperparameters", {})
+            self._stage_two_active = bool(hp.get("stage_two_active", False))
+            self._stage_two_activated_epoch = hp.get("stage_two_activated_epoch")
+            self._stage_two_activated_step = hp.get("stage_two_activated_step")
+            if self._stage_two_active:
+                # Activation is skipped on resume. Restore the live objective without
+                # reactivating SWA, which would reset the optimizer's learning rate.
+                def active_weight(key, name, fallback):
+                    return float(ckpt.get(key, hp.get(name, hp.get("swa_" + name, fallback))))
+
+                self.stage_two_enabled = True
+                self.a = self.stage_two_energy_weight = active_weight(
+                    "a", "energy_weight", self.stage_two_energy_weight)
+                self.b = self.stage_two_force_weight = active_weight(
+                    "b", "force_weight", self.stage_two_force_weight)
+                self.c = self.stage_two_stress_weight = active_weight(
+                    "c", "stress_weight", self.stage_two_stress_weight)
+            self._restore_dispersion_graph_observation(hp.get("dispersion_training_graph_observation"))
             log.warning(
                 "resumed optimizer/global_step from %s at epoch=%d step=%d; "
                 "scheduler history is not serialized, so stateful schedulers resume approximately",

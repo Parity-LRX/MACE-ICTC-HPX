@@ -1394,12 +1394,14 @@ def main(argv=None):
             training_state=bool(args.resume_training_state),
             strict=not args.finetune,
         )
+        if trainer.c > 0 and getattr(train_ds, "num_stress_labels", None) == 0:
+            raise ValueError("Resumed stress loss requires training data with stress/virial labels")
     if args.eval_only:
         va = trainer._val_pass()
         stress_text = (
             f"\n  Stress: RMSE={va['stress_rmse']:.6g} eV/A^3   "
             f"MAE={va['stress_mae']:.6g} eV/A^3"
-            if args.stress_weight > 0.0 else ""
+            if trainer.c > 0.0 else ""
         )
         print(f"[EVAL-ONLY] ckpt={args.resume_checkpoint}\n"
               f"  val total_loss={va['total_loss']:.6g}\n"
