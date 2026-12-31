@@ -35,6 +35,7 @@ import logging
 import math
 import os
 import time
+from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
@@ -236,6 +237,9 @@ class ForceTrainer:
         self.evals_per_epoch = max(1, int(evals_per_epoch))
         self.validation_interval_steps = max(0, int(validation_interval_steps))
         self.best_validation_loss = math.inf
+        self._epoch_progress = None
+        self._resume_rank_state = None
+        self._checkpoint_ranks = None
         self.eval_top_k_errors = max(0, int(eval_top_k_errors))
         self.last_val_top_errors: list[dict[str, float | int | str]] = []
         self.checkpoint_path = checkpoint_path
@@ -1651,7 +1655,52 @@ class ForceTrainer:
         else:
             loss.backward()
 
-    def train_epoch(self, epoch):
+    def _rng_state(self):
+        state = {"cpu": torch.get_rng_state()}
+        if self.device.type == "cuda":
+            state["cuda"] = torch.cuda.get_rng_state(self.device)
+        for name, obj in (("loader", self.train_loader),
+                          ("sampler", getattr(self.train_loader, "sampler", None))):
+            generator = getattr(obj, "generator", None)
+            if isinstance(generator, torch.Generator):
+                state[name] = generator.get_state()
+        return state
+
+    def _restore_rng(self, state):
+        torch.set_rng_state(state["cpu"].cpu())
+        if self.device.type == "cuda" and "cuda" in state:
+            torch.cuda.set_rng_state(state["cuda"].cpu(), self.device)
+        for name, obj in (("loader", self.train_loader),
+                          ("sampler", getattr(self.train_loader, "sampler", None))):
+            if name in state:
+                generator = getattr(obj, "generator", None)
+                if not isinstance(generator, torch.Generator):
+                    raise ValueError(f"resume requires the original {name} generator")
+                generator.set_state(state[name].cpu())
+
+    def _epoch_iterator(self, epoch):
+        """Recreate the sampler permutation, without replaying model updates."""
+        saved = self._resume_rank_state
+        progress = saved and saved["progress"]
+        if progress and progress["epoch"] != epoch:
+            raise ValueError("start_epoch must match the unfinished checkpoint epoch")
+        if saved:
+            self._restore_rng(progress["initial_rng"] if progress else saved["rng"])
+        initial_rng = self._rng_state()
+        batches = iter(self.train_loader)
+        seen = 0
+        sums = self._new_metric_sums()
+        if progress:
+            seen = progress["next_batch"]
+            sums = progress["sums"].copy()
+            for _ in range(seen):
+                next(batches)
+            # Iterator initialization and model updates consume different RNG streams.
+            self._restore_rng(saved["rng"])
+        self._resume_rank_state = None
+        return batches, initial_rng, seen, sums
+
+    def train_epoch(self, epoch, *, _defer_final_recovery=False):
         if self.train_sampler is not None and hasattr(self.train_sampler, "set_epoch"):
             self.train_sampler.set_epoch(epoch)
         self.model.train()
@@ -1662,16 +1711,19 @@ class ForceTrainer:
         recovery_interval = self.checkpoint_interval_steps if self.checkpoint_path is not None else 0
         if self._dist_ready():
             recovery_interval = int(self._broadcast_float(recovery_interval))
-        metric_sums = self._new_metric_sums()
+        self._final_recovery_due = False
+        batches, initial_rng, seen, metric_sums = self._epoch_iterator(epoch)
         t0 = time.time()
-        seen = 0
         _val_pts = set()
         if self.evals_per_epoch > 1 and self.val_loader is not None:
             for _k in range(1, self.evals_per_epoch):
-                _val_pts.add((n_batches * _k) // self.evals_per_epoch)
+                # A rolling checkpoint must never omit pending accumulated gradients.
+                target = (n_batches * _k) // self.evals_per_epoch
+                group = self.gradient_accumulation_steps
+                _val_pts.add(min(n_batches, (target // group + 1) * group) - 1)
         self.optimizer.zero_grad(set_to_none=True)
         accumulation_count = 0
-        for i, batch in enumerate(self.train_loader):
+        for i, batch in enumerate(batches, start=seen):
             if self._reached_max_steps():
                 break
             self._maybe_activate_stage_two(epoch)
@@ -1691,10 +1743,14 @@ class ForceTrainer:
                 accumulation_count = 0
                 self._step_scheduler_after_batch()
                 self._update_averaged_states(epoch)
-                if recovery_interval and self.global_step % recovery_interval == 0:
-                    self._save_recovery_checkpoint(epoch)
             self._accumulate_metric_sums(metric_sums, out)
             seen += 1
+            if optimizer_step:
+                self._epoch_progress = None if seen == n_batches else {
+                    "epoch": epoch, "next_batch": seen, "n_batches": n_batches,
+                    "accumulation": self.gradient_accumulation_steps,
+                    "initial_rng": initial_rng, "sums": metric_sums,
+                }
             step_validation = (
                 optimizer_step
                 and self.val_loader is not None
@@ -1733,6 +1789,15 @@ class ForceTrainer:
                 if self._dist_ready():
                     dist.barrier()
                 self.model.train()
+            if optimizer_step and recovery_interval and self.global_step % recovery_interval == 0:
+                if seen == n_batches:
+                    self._final_recovery_due = True
+                else:
+                    self._save_recovery_checkpoint(epoch)
+        # RandomSampler can advance its generator while exhausting the iterator.
+        # fit() additionally waits for the epoch-level scheduler and validation.
+        if self._final_recovery_due and not _defer_final_recovery:
+            self._save_recovery_checkpoint(epoch)
         avg = self._reduce_epoch_metrics(metric_sums)
         avg["time"] = time.time() - t0
         avg["steps"] = int(seen)
@@ -1814,6 +1879,49 @@ class ForceTrainer:
                 f.write(",".join(cols) + "\n")
             f.write(",".join(row) + "\n")
 
+    def _restore_training_progress(self, ckpt):
+        start_epoch = int(ckpt.get("epoch", -1)) + 1
+        self._epoch_progress = self._resume_rank_state = None
+        self.best_validation_loss = float(ckpt.get("best_validation_loss", math.inf))
+        scheduler = ckpt.get("lr_scheduler_state")
+        if scheduler is None:
+            # Older checkpoints have no reliable within-epoch position.
+            self._post_warmup_step = max(0, self.global_step - self.warmup_batches)
+            log.warning("Legacy checkpoint: inferring schedule from global_step and "
+                        "resuming at the next epoch without sampler history")
+        elif scheduler["kind"] == self._scheduler_kind:
+            self._post_warmup_step = scheduler["post_warmup_step"]
+            self._cosine_total_steps = scheduler["cosine_total_steps"]
+            hp = ckpt["training_hyperparameters"]
+            self.learning_rate = hp["learning_rate"]
+            self.min_learning_rate = hp["min_learning_rate"]
+            self.warmup_batches = hp["warmup_batches"]
+            self.warmup_start_ratio = hp["warmup_start_ratio"]
+            self._warmup_start_lr = hp["warmup_start_lr"]
+            if self._scheduler is not None:
+                self._scheduler.load_state_dict(scheduler["state"])
+        else:
+            log.warning("Scheduler changed from %s to %s, discarding scheduler history",
+                        scheduler["kind"], self._scheduler_kind)
+        ranks = ckpt.get("training_rank_states")
+        if ranks:
+            world_size = dist.get_world_size() if self._dist_ready() else 1
+            if len(ranks) != world_size:
+                if ranks[0]["progress"]:
+                    raise ValueError("mid-epoch resume requires the original world size")
+                log.warning("World size changed, discarding sampler history")
+                return start_epoch
+            saved = ranks[dist.get_rank() if self._dist_ready() else 0]
+            progress = saved["progress"]
+            if progress:
+                if (progress["n_batches"] != len(self.train_loader)
+                        or progress["accumulation"] != self.gradient_accumulation_steps):
+                    raise ValueError("mid-epoch resume requires the original loader length "
+                                     "and gradient accumulation")
+                start_epoch = progress["epoch"]
+            self._resume_rank_state = saved
+        return start_epoch
+
     def load_checkpoint(self, path, *, training_state: bool = False, strict: bool = True) -> int:
         ckpt = torch.load(path, map_location=self.device)
         state_source = "raw"
@@ -1866,7 +1974,7 @@ class ForceTrainer:
                     if torch.is_tensor(value):
                         group[key] = value.to(self.device)
             self.global_step = int(ckpt.get("global_step", 0))
-            start_epoch = int(ckpt.get("epoch", -1)) + 1
+            start_epoch = self._restore_training_progress(ckpt)
             if isinstance(ckpt.get("e3trans_ema_state_dict"), dict):
                 self._ema_state = {
                     k: v.to(self.device) if torch.is_tensor(v) else v
@@ -1896,11 +2004,8 @@ class ForceTrainer:
                 self.c = self.stage_two_stress_weight = active_weight(
                     "c", "stress_weight", self.stage_two_stress_weight)
             self._restore_dispersion_graph_observation(hp.get("dispersion_training_graph_observation"))
-            log.warning(
-                "resumed optimizer/global_step from %s at epoch=%d step=%d; "
-                "scheduler history is not serialized, so stateful schedulers resume approximately",
-                path, start_epoch, self.global_step,
-            )
+            log.info("resumed training from %s at epoch=%d step=%d",
+                     path, start_epoch, self.global_step)
         else:
             log.info(
                 "loaded model weights from %s (state_source=%s)",
@@ -1915,7 +2020,7 @@ class ForceTrainer:
             if self._reached_max_steps():
                 break
             self._maybe_activate_stage_two(epoch)
-            tr = self.train_epoch(epoch)
+            tr = self.train_epoch(epoch, _defer_final_recovery=True)
             sterm = f" S={tr['stress_loss']:.4f}" if self.c > 0 else ""
             phase = "stage2" if self._stage_two_active else "stage1"
             msg = (f"[epoch {epoch} step {self.global_step} {phase}] train loss={tr['total_loss']:.6g} "
@@ -1941,6 +2046,8 @@ class ForceTrainer:
                 print(msg, flush=True)
             self._step_scheduler_after_epoch(cur)
             self._checkpoint_after_validation(epoch, metric=cur)
+            if self._final_recovery_due:
+                self._save_recovery_checkpoint(epoch)
             if self._dist_ready():
                 dist.barrier()
             if self._reached_max_steps():
@@ -1970,11 +2077,11 @@ class ForceTrainer:
         save = self.checkpoint_path is not None and (improved or self.keep_checkpoints > 0)
         if not self._broadcast_float(float(save)):
             return
-        self._sync_dispersion_graph_observation()
-        if self.main_process:
-            if improved:
-                self.save_checkpoint(self.checkpoint_path, epoch=epoch)
-            self._save_rolling_checkpoint(epoch)
+        with self._checkpoint_context():
+            if self.main_process:
+                if improved:
+                    self.save_checkpoint(self.checkpoint_path, epoch=epoch)
+                self._save_rolling_checkpoint(epoch)
 
     # -------------------------------------------------------------- checkpoint
     def _collect_arch_metadata(self):
@@ -2162,12 +2269,36 @@ class ForceTrainer:
             return "raw"
         return requested
 
+    def _local_training_state(self):
+        return {"rng": self._rng_state(), "progress": self._epoch_progress}
+
+    @contextmanager
+    def _checkpoint_context(self):
+        """Collect per-rank state only on coordinated saves, never in rank-only I/O."""
+        self._sync_dispersion_graph_observation()
+        if self._dist_ready():
+            ranks = [None] * dist.get_world_size()
+            dist.all_gather_object(ranks, self._local_training_state())
+            self._checkpoint_ranks = ranks
+        try:
+            yield
+        finally:
+            self._checkpoint_ranks = None
+
     def save_checkpoint(self, path, *, epoch=0):
         os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
         default_state_source = self._default_state_source()
         ckpt = {
             "epoch": int(epoch),
             "global_step": int(self.global_step),
+            "best_validation_loss": self.best_validation_loss,
+            "lr_scheduler_state": {
+                "kind": self._scheduler_kind,
+                "post_warmup_step": self._post_warmup_step,
+                "cosine_total_steps": self._cosine_total_steps,
+                "state": self._scheduler.state_dict() if self._scheduler is not None else None,
+            },
+            "training_rank_states": self._checkpoint_ranks or [self._local_training_state()],
             "e3trans_state_dict": self._raw_model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "dtype": str(self.dtype).replace("torch.", ""),
@@ -2189,14 +2320,14 @@ class ForceTrainer:
 
     def _save_recovery_checkpoint(self, epoch: int) -> None:
         """Reduce current graph statistics on all ranks, then atomically save on rank zero."""
-        self._sync_dispersion_graph_observation()
-        if not self.main_process or self.checkpoint_path is None:
-            return
-        stem, ext = os.path.splitext(self.checkpoint_path)
-        path = f"{stem}.recovery{ext or '.pth'}"
-        tmp = f"{path}.tmp"
-        self.save_checkpoint(tmp, epoch=epoch)
-        os.replace(tmp, path)
+        with self._checkpoint_context():
+            if not self.main_process or self.checkpoint_path is None:
+                return
+            stem, ext = os.path.splitext(self.checkpoint_path)
+            path = f"{stem}.recovery{ext or '.pth'}"
+            tmp = f"{path}.tmp"
+            self.save_checkpoint(tmp, epoch=epoch)
+            os.replace(tmp, path)
 
     def _save_rolling_checkpoint(self, epoch: int) -> None:
         """Keep the N most-recent VALIDATION checkpoints (``--keep-checkpoints N``), saved at

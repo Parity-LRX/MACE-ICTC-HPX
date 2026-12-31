@@ -260,6 +260,8 @@ mff-train --data-dir /data/hpx-processed --resume-checkpoint /models/model.recov
 
 两者语义不同。`--finetune` 是 warm start，不与 `--resume-training-state` 混用。架构超参数会从兼容 checkpoint 对齐，显式改架构时还应检查加载日志和缺失/多余参数。
 
+新版恢复文件会保存余弦学习率进度和原定总步数。轮中续训时请保持数据集、采样种子、批大小、梯度累积步数和进程数不变。加载器会按原顺序读过已完成的批次，只对剩余批次执行模型计算。旧版文件缺少批次位置，仍从下一轮开始。
+
 ## 10. MH-1 后训练的 Python 入口
 
 完整的 head/元素检查、图准备、冻结推理、微调、恢复和模型打包见 **[MH-1 专章](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/mh1.md)**。

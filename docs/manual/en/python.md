@@ -254,6 +254,8 @@ mff-train --data-dir /data/hpx-processed --resume-checkpoint /models/model.recov
 
 `--finetune` is a warm start and cannot be combined with `--resume-training-state`. Compatible checkpoint architecture metadata is aligned during loading; inspect missing/unexpected keys when explicitly changing architecture.
 
+New recovery checkpoints retain the cosine schedule, including the original step budget. For a mid-epoch restart, keep the same dataset, sampler seed, batch size, accumulation and number of ranks. The loader reads past the completed batches to restore the order. Only the remaining batches run through the model. Older checkpoints lack the batch position and resume at the next epoch.
+
 ## 10. MH-1 post-training APIs
 
 See the **[dedicated MH-1 chapter](https://github.com/Parity-LRX/MACE-ICTC-HPX/blob/main/docs/manual/en/mh1.md)** for a complete workflow, full-element graph construction, frozen inference, saving, recovery and LAMMPS packaging.

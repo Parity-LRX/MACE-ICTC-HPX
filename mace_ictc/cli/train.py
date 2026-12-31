@@ -842,7 +842,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--resume-checkpoint", default=None,
                     help="Load model weights from a previous MACE-ICTC checkpoint before training.")
     ap.add_argument("--resume-training-state", action="store_true",
-                    help="With --resume-checkpoint, also restore optimizer/global_step and continue epoch numbering.")
+                    help="With --resume-checkpoint, restore optimizer, schedule and batch position. "
+                         "Keep the same dataset, sampler seed, batch size and accumulation for mid-epoch runs.")
     ap.add_argument("--finetune", action="store_true",
                     help="Warm-start: non-strict load of --resume-checkpoint (load matching backbone weights, "
                          "leave any NEWLY-ADDED long-range head freshly initialized). Fresh optimizer (do not "

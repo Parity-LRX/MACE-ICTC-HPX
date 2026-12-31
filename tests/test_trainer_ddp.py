@@ -71,7 +71,17 @@ def _run_recovery(rank, directory):
         # No validation before the save. Historical counts were already reduced.
         trainer._restore_dispersion_graph_observation({"observed_batches": 5})
         trainer._dispersion_graph_observation["observed_batches"] = rank + 1
-        trainer.train_epoch(0)
+        expected = trainer.train_epoch(0)
+        final_weights = {k: v.clone() for k, v in model.state_dict().items()}
+        # Rank zero wrote one file for both ranks. Each needs its own partial sums.
+        dist.barrier()
+        start = trainer.load_checkpoint(directory / "model.recovery.pth", training_state=True)
+        assert start == 0 and trainer.global_step == 2
+        actual = trainer.train_epoch(start)
+        assert trainer.global_step == 3
+        assert actual["steps"] == expected["steps"] == 3
+        assert actual["total_loss"] == expected["total_loss"]
+        torch.testing.assert_close(model.state_dict(), final_weights, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 
